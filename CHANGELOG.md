@@ -1,0 +1,12 @@
+# Changelog
+
+## Unreleased
+
+## v0.1.0
+
+First versioned release of the Linux launcher.
+
+- Install or update the launcher with `localmodel update`, select a release with `localmodel update VERSION`, and check the installed version with `localmodel --version`.
+- Download, test, and run Hugging Face GGUF models through Ollama. Compare models on three reproducible coding tasks with `localmodel bench`.
+- Work in a project with file tools, literal search, and optional isolated Bash jobs. Inspect the active prompt and the last request's tool calls.
+- Save, compact, and resume project sessions locally.

@@ -9,11 +9,26 @@ Use Linux or WSL2 with Python 3.9+, Git, and a GPU visible to Ollama. For NVIDIA
 ```bash
 git clone https://github.com/ariceggers/localmodel.git
 cd localmodel
-install -Dm755 localmodel "$HOME/.local/bin/localmodel"
+./localmodel update
 export PATH="$HOME/.local/bin:$PATH"
+localmodel --version
 ```
 
-If your login shell does not already include `~/.local/bin`, add the export to `~/.bashrc`. To update an existing install, repeat the `install` command from the updated checkout.
+If your login shell does not already include `~/.local/bin`, add the export to `~/.bashrc`.
+
+## Update or reinstall
+
+Run these from any project directory.
+
+```bash
+localmodel --version         # Show the installed version.
+localmodel update            # Install the latest stable release.
+localmodel update v0.1.0     # Install this exact release, including a downgrade.
+```
+
+For an older launcher that does not recognize `update`, run `git pull --ff-only && ./localmodel update` from the original Git checkout. For an offline install from that checkout, run `install -Dm755 ./localmodel "$HOME/.local/bin/localmodel"`.
+
+The updater checks the release asset's SHA-256 and atomically replaces `~/.local/bin/localmodel`. When the contents change, it saves the previous copy as `~/.local/bin/localmodel.bak`, including any prompt edits. Compare the two with `diff -u ~/.local/bin/localmodel.bak ~/.local/bin/localmodel`. Models, configuration, and sessions live separately. Restart the launcher to use the installed version. [Releases](https://github.com/ariceggers/localmodel/releases) · [Changelog](./CHANGELOG.md)
 
 ## Download, test, run
 
@@ -151,3 +166,15 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI uses scripted model replies and requires real Bubblewrap isolation. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
+
+## Cut a release
+
+Keep changes under `Unreleased` in the changelog. For a release, set `VERSION` in `localmodel` and move the notes under a matching `## vX.Y.Z` heading. Use a patch bump for fixes and a minor bump for features. During 0.x development, call out breaking changes in a minor release. Merge the changes into `main` and wait for CI to pass.
+
+From the updated `main` checkout, tag the tested commit and push the tag. CI checks the tag against the launcher version, reruns the suite, and publishes the executable with the changelog entry as its release notes.
+
+```bash
+tag="v$(./localmodel --version | cut -d' ' -f2)"
+git tag -a "$tag" -m "localmodel $tag"
+git push origin "refs/tags/$tag"
+```
