@@ -1,0 +1,17 @@
+name: Test localmodel
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install shell runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap ripgrep
+      - name: Run tests including the live namespace check
+        run: sudo env LOCALMODEL_REQUIRE_SANDBOX_TEST=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v

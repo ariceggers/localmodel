@@ -1,0 +1,77 @@
+# localmodel
+
+A Linux coding-agent harness for local models. Ollama loads the model and runs inference. `localmodel` selects and tests a Hugging Face GGUF, gives the model tools for one project directory, and sends file contents, command output, and exit codes back to the model. The launcher uses the Python standard library.
+
+## Install
+
+Use Linux or WSL2 with Python 3.9+, Git, and a GPU visible to Ollama. For NVIDIA, confirm the driver with `nvidia-smi`. Install Ollama using its [Linux instructions](https://docs.ollama.com/linux).
+
+```bash
+git clone https://github.com/ariceggers/localmodel.git
+cd localmodel
+install -Dm755 localmodel "$HOME/.local/bin/localmodel"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+If your login shell does not already include `~/.local/bin`, add the export to `~/.bashrc`. To update an existing install, repeat the `install` command from the updated checkout.
+
+## Download, test, run
+
+Run these commands from the project directory the assistant should use.
+
+```bash
+# Download this quantization and test it without opening chat.
+localmodel --model bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M --test-only
+
+# Open chat with the last model that passed.
+localmodel
+
+# Switch models, test, and open chat in one command.
+localmodel -m bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M
+```
+
+| Flag | Effect |
+| --- | --- |
+| `-m`, `--model OWNER/REPO[:QUANT]` | Select an Ollama-compatible Hugging Face GGUF repo. A model page URL also works. A successful check saves the selection. |
+| `--test-only` | Run the startup checks and exit. Combine with `--shell` to check shell isolation as well. |
+| `--shell` | Enable isolated Bash jobs in addition to the file tools. |
+| `-h`, `--help` | Print usage. |
+
+The first run defaults to Llama 3.1 8B Instruct, Q4_K_M. The launcher connects to `127.0.0.1:11434` and starts Ollama there if needed. Cached models can run offline. Choose a quantization listed on the model's **Files and versions** tab. [Hugging Face GGUF support](https://huggingface.co/docs/hub/ollama)
+
+A passing check means the model returned the expected JSON reply and Ollama reported a positive VRAM allocation for that model. Partial GPU offload passes. Use `ollama list` to see cached models and `ollama ps` to see which model is loaded and its CPU/GPU split.
+
+## Working in a project
+
+The assistant can list, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
+
+- `/overview` reads excerpts from up to six project files before requesting an explanation. The terminal shows which files it opened.
+- `/reset` clears chat history. `/exit` ends the session.
+
+## Bash jobs
+
+On Ubuntu, install the shell dependencies with `sudo apt install bubblewrap ripgrep`. Shell mode needs working Linux user, mount, PID, and network namespaces. On systems with Codex installed, the launcher can also use its bundled Bubblewrap executable.
+
+```bash
+localmodel --shell
+```
+
+Ask the model to run the project's tests, fix a failure, and rerun the check. To run a command yourself, enter it at the `you>` prompt:
+
+```text
+/run git status --short
+/run rg -n 'def prepare' .
+/run python3 -m unittest discover -s tests -v
+```
+
+Each job starts in `/workspace`, a writable mount of the launch directory. System tools under `/usr` are read-only. Each job gets its own temporary home, temporary directory, and network namespace. Preinstall project dependencies before starting an offline build. Use a project checkout as the launch directory.
+
+Commands return combined stdout and stderr, a job ID, and an exit code on completion. `/jobs` lists jobs, `/logs ID` follows new output, and `/stop ID` terminates a job. Ctrl+C while following logs returns to the prompt. Ending the session stops its jobs. The launcher keeps the latest 6,000 bytes of unread output per job and reports discarded bytes.
+
+## Test the launcher
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests exercise file tools, model selection, shell dispatch, and job control. The live isolation test runs when Bubblewrap and Linux namespaces are available. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` to require it to pass.
