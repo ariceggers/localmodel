@@ -240,11 +240,16 @@ def main():
     if args.verify:
         verify(issues)
         return
-    model = app.model_name("ollama:" + args.model).removeprefix("ollama:")
+    name = args.model.strip()
+    if name.startswith(("hf.co/", "huggingface.co/", "https://huggingface.co/")):
+        model = app.model_name(name)
+    else:
+        model = app.model_name("ollama:" + name.removeprefix("ollama:")).removeprefix("ollama:")
     aider = shutil.which(args.aider)
     if not aider:
         parser.error("Install aider-chat and pass --aider /path/to/venv/bin/aider.")
-    output = args.output or Path("comparison-" + time.strftime("%Y%m%d-%H%M%S"))
+    aider = str(Path(aider).resolve())
+    output = args.output or app.data_path("XDG_STATE_HOME", ".local/state", "comparisons") / time.strftime("%Y%m%d-%H%M%S")
     if output.exists():
         parser.error(f"Choose a new output directory: {output}")
     # Preflight before downloading weights or timing either client.
