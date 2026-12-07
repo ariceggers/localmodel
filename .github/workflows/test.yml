@@ -42,10 +42,19 @@ jobs:
           git add metrics.py
           git -c user.name=CI -c user.email=ci@example.com commit -qm 'Add ratio calculation'
           sed -i 's@return total / count@return total / 0@' metrics.py
-          printf '%s\n' '/backend http://127.0.0.1:11434/v1' '/model qwen2.5-coder:1.5b' '/review division by zero' /trace /exit \
+          printf '%s\n' '/backend http://127.0.0.1:11434/v1' '/model qwen2.5-coder:1.5b' /review /trace /exit \
             | "$GITHUB_WORKSPACE/localmodel" | tee "$RUNNER_TEMP/review.log"
           grep -F 'Outcome: answered' "$RUNNER_TEMP/review.log"
-          grep -F 'return total / 0' metrics.py
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          journal, = Path(os.environ["XDG_STATE_HOME"]).rglob("*.jsonl")
+          events = [json.loads(line) for line in journal.read_text().splitlines()]
+          replies = [event["content"] for event in events if event["kind"] == "message" and event["role"] == "assistant"]
+          finding = json.loads(replies[-1])["answer"]
+          assert "metrics.py" in finding and re.search(r"zero|/\s*0|by 0", finding, re.I), finding
+          assert Path("metrics.py").read_text() == "def ratio(total, count):\n    return total / 0\n"
+          PY
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

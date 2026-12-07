@@ -165,7 +165,7 @@ For an ordinary chat turn, the launcher sends your input as a user message. Its 
 - `SYSTEM` tells the model how to inspect files, request tools with JSON, and return a final answer.
 - `SHELL_INSTRUCTIONS` adds the Bash, poll, and stop actions when you enable Bash with `/shell on` or `--shell`. In file-only mode the launcher adds the sentence `You have no shell tool.`
 
-At `you>`, enter `/prompt` to see the exact system message for this session. To inspect both source strings from your terminal, run this command.
+At `you>`, enter `/prompt` to see the system message for the next ordinary request, including project guidance and connected MCP tools. To inspect both source strings from your terminal, run this command.
 
 ```bash
 sed -n -e '/^SYSTEM = """/,/"""$/p' -e '/^SHELL_INSTRUCTIONS = """/,/"""$/p' "$(command -v localmodel)"
@@ -186,7 +186,7 @@ nano '+/SYSTEM = """' ./localmodel
 install -Dm755 localmodel "$HOME/.local/bin/localmodel"
 ```
 
-Other model inputs depend on the command. `/overview` sends a generated user request with file excerpts. Compaction uses a separate summarization prompt in `Conversation.context`. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
+Other model inputs depend on the command. `/overview` and `/review` use a read-only system message. They supply project excerpts and Git changes respectively. Compaction uses a separate summarization prompt in `Conversation.context`. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
 
 ## Resume a session
 
