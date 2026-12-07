@@ -211,6 +211,15 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(cli.memory.last_trace["request"], "/review arithmetic")
             self.assertEqual(cli.memory.last_trace["events"][0]["action"], "diff")
 
+    def test_protocol_repair_and_early_exit_leave_a_trace(self):
+        memory = app.Conversation()
+        with patch.object(app, "chat", return_value="ordinary prose") as chat, self.assertRaisesRegex(app.LauncherError, "three"):
+            app.workspace_request("demo", self.root, None, memory, "Inspect this project")
+        self.assertEqual(chat.call_count, 3)
+        self.assertEqual(memory.last_trace["events"][-1]["reply_excerpt"], "ordinary prose")
+        with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
+
 
 class McpTests(unittest.TestCase):
     def setUp(self):
@@ -296,6 +305,23 @@ send(id=msg["id"], result={"content": [], "structuredContent": {"answer": 42}})
 
 
 class BackendTests(unittest.TestCase):
+    def test_json_mode_falls_back_only_on_explicit_format_rejection(self):
+        model = app.ServerModel("http://127.0.0.1:1234/v1", "format-test")
+        reply = {"choices": [{"message": {"content": '{"answer":"ok"}'}}]}
+        unsupported = app.ApiError(model.base, "chat/completions", 400, "Unsupported response_format type")
+        self.addCleanup(app.MODELS_WITHOUT_JSON_MODE.discard, model)
+        with patch.object(app, "api", side_effect=[unsupported, reply, reply]) as api:
+            app.chat(model, [])
+            app.chat(model, [])
+        payloads = [request.args[1] for request in api.call_args_list]
+        self.assertEqual(payloads[0]["response_format"], {"type": "json_object"})
+        self.assertNotIn("response_format", payloads[1])
+        self.assertNotIn("response_format", payloads[2])
+        with patch.object(app, "api", side_effect=app.ApiError(model.base, "chat/completions", 401, "unauthorized")) as api:
+            with self.assertRaises(app.ApiError):
+                app.chat(model, [])
+            api.assert_called_once()
+
     def test_cli_chat_with_http_server(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from threading import Thread
