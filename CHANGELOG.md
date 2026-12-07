@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Document first-time Ollama and GPU setup, optional shell dependencies, and when session compaction runs.
+
 ## v0.1.0
 
 First versioned release of the Linux launcher.

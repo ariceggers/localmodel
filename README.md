@@ -2,9 +2,31 @@
 
 A Linux coding-agent harness for local models. Ollama loads the model and runs inference. `localmodel` selects and tests a Hugging Face GGUF, gives the model tools for one project directory, and sends file contents, command output, and exit codes back to the model. The launcher uses the Python standard library.
 
+## Requirements
+
+**Install Ollama before your first chat.** Ollama downloads the model and runs inference. The launcher can start an installed Ollama server on `127.0.0.1:11434`. You can install and update the launcher, print its version, or list saved sessions before setting up Ollama.
+
+| For | Requirements |
+| --- | --- |
+| Launcher | Linux or a Linux distribution inside WSL2, Python 3.9+ on `PATH`, and a writable home directory. The launcher uses only the Python standard library. |
+| Installation below | Git to clone the repo, curl and zstd for Ollama's Linux installer, and internet access to download the software. |
+| Chat, model tests, and benchmarks | The Linux `ollama` command on `PATH`, local access to port 11434, and a GPU with a driver supported by Ollama. The launcher checks for a positive GPU memory allocation. Partial GPU offload passes. CPU-only inference fails this check. [Ollama hardware support](https://docs.ollama.com/gpu) |
+| Model storage and memory | Free disk space for the selected GGUF and enough combined GPU and system memory to load it with an 8,192-token context. The example 7B download is 4.68 GB. Runtime memory depends on the model and quantization. Internet access is needed for the first download of each model. Cached models can run offline. [Example model sizes](https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF) |
+| Optional `--shell` and `bench` | Bash at `/bin/bash`, Python at `/usr/bin/python3`, Bubblewrap (`bwrap` with `--disable-userns`), and permission to create Linux namespaces. Install the build tools your project needs to run. Ripgrep is optional. |
+
 ## Install
 
-Use Linux or WSL2 with Python 3.9+, Git, and a GPU visible to Ollama. For NVIDIA, confirm the driver with `nvidia-smi`. Install Ollama using its [Linux instructions](https://docs.ollama.com/linux).
+On Ubuntu 24.04, including Ubuntu inside WSL2, run the following in the Linux terminal. For NVIDIA on WSL2, install the compatible GPU driver on Windows first. On native Linux, install the driver for your distribution. NVIDIA users can check that the card is visible with `nvidia-smi` in the Linux terminal. [WSL GPU setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl) · [Ollama Linux setup](https://docs.ollama.com/linux)
+
+```bash
+sudo apt update
+sudo apt install python3 git curl ca-certificates zstd
+python3 --version
+curl -fsSL https://ollama.com/install.sh | sh
+ollama --version
+```
+
+Install the launcher as the user who will run it.
 
 ```bash
 git clone https://github.com/ariceggers/localmodel.git
@@ -15,20 +37,6 @@ localmodel --version
 ```
 
 If your login shell does not already include `~/.local/bin`, add the export to `~/.bashrc`.
-
-## Update or reinstall
-
-Run these from any project directory.
-
-```bash
-localmodel --version         # Show the installed version.
-localmodel update            # Install the latest stable release.
-localmodel update v0.1.0     # Install this exact release, including a downgrade.
-```
-
-For an older launcher that does not recognize `update`, run `git pull --ff-only && ./localmodel update` from the original Git checkout. For an offline install from that checkout, run `install -Dm755 ./localmodel "$HOME/.local/bin/localmodel"`.
-
-The updater checks the release asset's SHA-256 and atomically replaces `~/.local/bin/localmodel`. When the contents change, it saves the previous copy as `~/.local/bin/localmodel.bak`, including any prompt edits. Compare the two with `diff -u ~/.local/bin/localmodel.bak ~/.local/bin/localmodel`. Models, configuration, and sessions live separately. Restart the launcher to use the installed version. [Releases](https://github.com/ariceggers/localmodel/releases) · [Changelog](./CHANGELOG.md)
 
 ## Download, test, run
 
@@ -54,9 +62,23 @@ localmodel -m bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M
 | `--sessions` | List saved sessions in the current directory, newest first. Works offline. |
 | `-h`, `--help` | Print usage. |
 
-The first run defaults to Llama 3.1 8B Instruct, Q4_K_M. The launcher connects to `127.0.0.1:11434` and starts Ollama there if needed. Cached models can run offline. Choose a quantization listed on the model's **Files and versions** tab. [Hugging Face GGUF support](https://huggingface.co/docs/hub/ollama)
+The first run defaults to Llama 3.1 8B Instruct, Q4_K_M. Choose a quantization listed on the model's **Files and versions** tab. The launcher pulls a missing model automatically. [Hugging Face GGUF support](https://huggingface.co/docs/hub/ollama)
 
 A passing check means the model returned the expected JSON reply and Ollama reported a positive VRAM allocation for that model. Partial GPU offload passes. Use `ollama list` to see cached models and `ollama ps` to see which model is loaded and its CPU/GPU split.
+
+## Update or reinstall
+
+Run these from any project directory.
+
+```bash
+localmodel --version         # Show the installed version.
+localmodel update            # Install the latest stable release.
+localmodel update v0.1.0     # Install this exact release, including a downgrade.
+```
+
+For an older launcher that does not recognize `update`, run `git pull --ff-only && ./localmodel update` from the original Git checkout. For an offline install from that checkout, run `install -Dm755 ./localmodel "$HOME/.local/bin/localmodel"`.
+
+The updater checks the release asset's SHA-256 and atomically replaces `~/.local/bin/localmodel`. When the contents change, it saves the previous copy as `~/.local/bin/localmodel.bak`, including any prompt edits. Compare the two with `diff -u ~/.local/bin/localmodel.bak ~/.local/bin/localmodel`. Models, configuration, and sessions live separately. Restart the launcher to use the installed version. [Releases](https://github.com/ariceggers/localmodel/releases) · [Changelog](./CHANGELOG.md)
 
 ## Benchmark models
 
@@ -137,13 +159,14 @@ Resume loads the saved model by default. Pass `-m OWNER/REPO:QUANT` to switch mo
 
 Each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private JSONL file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. Files are grouped by the project's absolute path. They contain plaintext project excerpts and command output. One terminal can write a given session at a time.
 
-Compaction estimates prompt size from UTF-8 bytes and reserves space for a reply. The model receives working notes, recent messages, and the active request when needed. Long individual messages can be excerpted for inference. Their full recorded text stays on disk. Summaries are model-generated and can miss details.
+Before each chat step, including after a tool result, the launcher estimates prompt size from UTF-8 bytes and reserves space for a reply. When history exceeds the remaining budget, it prints `Compacting …` and asks the local model to summarize older messages. The chat continues with those notes, recent messages, and the active request. Long individual messages can be excerpted for inference. The full transcript stays on disk. Summaries can miss details.
 
 ## Bash jobs
 
-On Ubuntu, install the shell dependencies with `sudo apt install bubblewrap ripgrep`. Shell mode needs working Linux user, mount, PID, and network namespaces. On systems with Codex installed, the launcher can also use its bundled Bubblewrap executable.
+On Ubuntu, install Bubblewrap with `sudo apt install bubblewrap`. Add `ripgrep` if you want the `rg` shell command. On systems with Codex installed, the launcher can also use its bundled Bubblewrap executable. Run the isolation and model checks before opening shell chat.
 
 ```bash
+localmodel --shell --test-only
 localmodel --shell
 ```
 
