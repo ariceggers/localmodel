@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.3.1
+
+- License localmodel under MIT and include the full notice in the standalone launcher.
+
 ## v0.3.0
 
 - Inspect staged, unstaged, and untracked changes with `/diff`. Use `/review [focus]` for a read-only model review.
