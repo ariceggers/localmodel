@@ -8,6 +8,7 @@ import csv
 import fcntl
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -362,7 +363,7 @@ def search_directory(directory, path, query):
                 except ValueError:
                     continue
                 report["files_searched"] += 1
-                for number, line in enumerate(contents.splitlines(), 1):
+                for number, line in enumerate(io.StringIO(contents, newline=None), 1):
                     index = line.find(query)
                     if index < 0:
                         continue
@@ -370,7 +371,7 @@ def search_directory(directory, path, query):
                         report["limit"] = "match limit"
                         return report
                     start = max(0, index - 40)
-                    snippet = line[start:start + 240]
+                    snippet = line[start:start + 240].rstrip("\n")
                     report["matches"].append({"path": str(Path(path) / folder / name),
                                               "line": number, "text": snippet})
     return report
@@ -604,12 +605,18 @@ SUMMARY_BYTES = 2400
 
 
 def excerpt(text, limit):
+    if limit <= 0:
+        return ""
     raw = text.encode("utf-8", errors="replace")
     if len(raw) <= limit:
         return text
     marker = "\n[excerpt shortened for context]\n"
-    side = (limit - len(marker)) // 2
-    return raw[:side].decode(errors="ignore") + marker + raw[-side:].decode(errors="ignore")
+    remaining = limit - len(marker)
+    if remaining < 2:
+        return raw[:limit].decode(errors="ignore")
+    head = remaining // 2
+    tail = remaining - head
+    return raw[:head].decode(errors="ignore") + marker + raw[-tail:].decode(errors="ignore")
 
 
 def system_message(shell, resumed):
@@ -670,6 +677,9 @@ class Conversation:
         available = PROMPT_BYTES - len(system_text.encode()) - SUMMARY_BYTES - 160
         if active_prompt is not None:
             available -= 1400
+        if available <= 32:
+            raise LauncherError("The system prompt leaves no room for a conversation message. "
+                                "Shorten the instructions in the launcher and restart.")
         visible = [{"role": m["role"], "content": excerpt(m["content"], available - 32)} for m in self.messages]
         if trace is not None:
             shortened = sum(m != v for m, v in zip(self.messages, visible))
@@ -1021,7 +1031,7 @@ def bench_read(root, path):
     return text
 
 
-def grade_packing(source, repetition):
+def grade_packing(source, test_source, repetition):
     # The host owns the expectations. Execute only the submitted module in a fresh sandbox.
     capacity = 5 + repetition
     cases = [(0, 7), (1, 4), (12, 4), (2 * capacity + 1, capacity), (9, 1)]
@@ -1041,6 +1051,14 @@ def grade_packing(source, repetition):
         values = None
     if not isinstance(values, list) or values != expected or not all(type(value) is int for value in values):
         return "Incorrect result on held-out packing cases."
+    files = {"packing.py": source, "test_packing.py": test_source}
+    with bench_workspace(files) as root, closing(ShellSession(root)) as grader:
+        command = "/usr/bin/python3 -I -B -m unittest discover -p test_packing.py"
+        result = grader.action({"action": "shell", "command": command}, wait=5)
+    if result["state"] == "running":
+        return "Visible unit test timed out."
+    if result["exit_code"] != 0:
+        return f"Visible unit test exited with code {result['exit_code']}."
     return None
 
 
@@ -1070,7 +1088,7 @@ def bench_trial(model, task, repetition):
                 error = f"Invalid submission: {exc}"
     if not error:
         if task == "repair-test":
-            error = grade_packing(source, repetition)
+            error = grade_packing(source, files["test_packing.py"], repetition)
         else:
             lines = [line.strip() for line in answer.splitlines() if line.strip() and line.strip() != "```"]
             last = lines[-1] if lines else ""
@@ -1105,7 +1123,7 @@ def nvidia_inventory():
 
 
 def benchmark(models, runs, output):
-    report = {"suite": BENCH_SUITE, "runs_per_task": runs, "tasks": list(BENCH_TASKS),
+    report = {"suite": BENCH_SUITE, "grader_version": 2, "runs_per_task": runs, "tasks": list(BENCH_TASKS),
               "context_tokens": CONTEXT, "temperature": TEMPERATURE, "turn_limit": TURN_LIMIT,
               "host_nvidia_inventory": nvidia_inventory(), "models": []}
     for gpu in report["host_nvidia_inventory"]["devices"]:

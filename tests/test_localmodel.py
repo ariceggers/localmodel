@@ -132,6 +132,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(app.perform(self.root, search)["matches"], [])
         self.assertIsNone(app.perform(self.root, {**search, "query": "Y"})["limit"])
 
+    def test_search_line_numbers_follow_text_file_newlines(self):
+        (self.work / "example").write_bytes("header\fsection\r\none\u2028two\rnext\nlast".encode())
+        for query, number in [("header\fsection", 1), ("one\u2028two", 2), ("next", 3), ("last", 4)]:
+            with self.subTest(query=query):
+                match, = self.tool("search", ".", query=query)["matches"]
+                self.assertEqual(match, {"path": "example", "line": number, "text": query})
+
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
@@ -356,6 +363,23 @@ class LaunchTests(unittest.TestCase):
             memory.context(self.model, {"role": "system", "content": app.SYSTEM}, active_prompt=prompt)
         summarizer.assert_not_called()
 
+    def test_long_custom_system_prompt_preserves_the_context_budget(self):
+        memory = app.Conversation()
+        prompt = "é" * 3000
+        memory.add("user", prompt)
+        for limit in (0, 1, 31, 32, 33, 34, 35, 36, 128):
+            with self.subTest(limit=limit):
+                self.assertLessEqual(len(app.excerpt(prompt, limit).encode()), limit)
+        room = app.PROMPT_BYTES - app.SUMMARY_BYTES - 160 - 1400
+        system = {"role": "system", "content": "s" * (room - 64)}
+        messages = memory.context(self.model, system, active_prompt=prompt)
+        self.assertEqual(messages[0], system)
+        self.assertLessEqual(sum(len(m["content"].encode()) + 32 for m in messages), app.PROMPT_BYTES)
+        self.assertEqual(memory.messages[-1]["content"], prompt)
+        system["content"] = "s" * app.PROMPT_BYTES
+        with self.assertRaisesRegex(app.LauncherError, "system prompt"):
+            memory.context(self.model, system, active_prompt=prompt)
+
     def test_shell_observes_failure_then_edit_then_passing_test(self):
         # Exercise real Bash in this temporary test project. Namespace setup is tested separately.
         entry = self.work / "main.py"
@@ -562,6 +586,16 @@ class BenchmarkTests(unittest.TestCase):
                 trial = app.bench_trial("model", "repair-test", 1)
                 self.assertFalse(trial["passed"])
                 self.assertIn(reason, trial["reason"])
+
+    def test_passing_held_out_cases_still_requires_the_visible_test_to_pass(self):
+        source = ("def boxes_needed(units, capacity):\n"
+                  "    if capacity == 3:\n        return units // capacity\n"
+                  "    return (units + capacity - 1) // capacity\n")
+        with patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "write", "path": "packing.py", "text": source}), '{"answer":"Done."}']):
+            trial = app.bench_trial("model", "repair-test", 1)
+        self.assertFalse(trial["passed"])
+        self.assertIn("Visible unit test", trial["reason"])
 
     def test_failed_model_setup_keeps_results_and_continues(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", side_effect=[

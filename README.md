@@ -53,7 +53,7 @@ localmodel bench -m bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M 
   -m bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M --output comparison.json
 ```
 
-The first two tasks trace a CLI call and diagnose an invalid configuration. Their graders check a requested final line against the fixture and verify the original files. The repair task leaves the visible test intact and grades the submitted implementation against additional inputs in a fresh sandbox. Each model gets the same fixture for a given repetition, a fresh conversation per task, an 8,192-token context, and temperature zero.
+The first two tasks trace a CLI call and diagnose an invalid configuration. Their graders check a requested final line against the fixture and verify the original files. To pass the repair task, the submitted implementation must pass the original unit test and the held-out cases in separate clean sandboxes. Reports with `grader_version: 2` apply both checks. Each model gets the same fixture for a given repetition, a fresh conversation per task, an 8,192-token context, and temperature zero.
 
 The report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when Ollama supplies them. Timing excludes model preparation and grading. Results are checkpointed after each trial. A model setup or service error marks the comparison incomplete and exits nonzero. A completed benchmark can have failing tasks.
 
@@ -85,7 +85,7 @@ For an ordinary chat turn, the launcher sends your input as a user message. Its 
 - `SYSTEM` tells the model how to inspect files, request tools with JSON, and return a final answer.
 - `SHELL_INSTRUCTIONS` adds the Bash, poll, and stop actions when you launch with `--shell`. In file-only mode the launcher adds the sentence `You have no shell tool.`
 
-To see the exact wording in your installed copy, enter `/exit` if you're at `you>`, then run this in your terminal.
+At `you>`, enter `/prompt` to see the exact system message for this session. To inspect both source strings from your terminal, run this command.
 
 ```bash
 sed -n -e '/^SYSTEM = """/,/"""$/p' -e '/^SHELL_INSTRUCTIONS = """/,/"""$/p' "$(command -v localmodel)"
