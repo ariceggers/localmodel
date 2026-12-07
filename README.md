@@ -244,3 +244,7 @@ tag="v$(./localmodel --version | cut -d' ' -f2)"
 git tag -a "$tag" -m "localmodel $tag"
 git push origin "refs/tags/$tag"
 ```
+
+## License
+
+localmodel is distributed under the [MIT License](./LICENSE).
