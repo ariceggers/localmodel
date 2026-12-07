@@ -35,6 +35,8 @@ localmodel -m bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M
 | `-m`, `--model OWNER/REPO[:QUANT]` | Select an Ollama-compatible Hugging Face GGUF repo. A model page URL also works. A successful check saves the selection. |
 | `--test-only` | Run the startup checks and exit. Combine with `--shell` to check shell isolation as well. |
 | `--shell` | Enable isolated Bash jobs in addition to the file tools. |
+| `--resume [ID]` | Reopen the latest session for the current directory, or select a session by ID. |
+| `--sessions` | List saved sessions in the current directory, newest first. Works offline. |
 | `-h`, `--help` | Print usage. |
 
 The first run defaults to Llama 3.1 8B Instruct, Q4_K_M. The launcher connects to `127.0.0.1:11434` and starts Ollama there if needed. Cached models can run offline. Choose a quantization listed on the model's **Files and versions** tab. [Hugging Face GGUF support](https://huggingface.co/docs/hub/ollama)
@@ -62,7 +64,24 @@ On multi-GPU hosts, Ollama chooses model placement. The report lists the NVIDIA 
 The assistant can list, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. The terminal shows which files it opened.
-- `/reset` clears chat history. `/exit` ends the session.
+- `/compact` summarizes earlier messages and keeps recent messages in context. Compaction also runs automatically during long tasks.
+- `/reset` clears the active context. The local transcript retains earlier turns. `/exit` ends the session.
+
+## Resume a session
+
+Run these commands in the same project directory. Bare `localmodel` starts a new session.
+
+```bash
+localmodel --sessions
+localmodel --resume
+localmodel --resume --shell
+```
+
+Resume loads the saved model by default. Pass `-m OWNER/REPO:QUANT` to switch models while keeping the conversation. The launcher waits for a new request. Shell jobs end with the old process, and recorded commands are never replayed.
+
+Each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private JSONL file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. Files are grouped by the project's absolute path. They contain plaintext project excerpts and command output. One terminal can write a given session at a time.
+
+Compaction estimates prompt size from UTF-8 bytes and reserves space for a reply. The model receives working notes, recent messages, and the active request when needed. Long individual messages can be excerpted for inference. Their full recorded text stays on disk. Summaries are model-generated and can miss details.
 
 ## Bash jobs
 
@@ -90,4 +109,4 @@ Commands return combined stdout and stderr, a job ID, and an exit code on comple
 python3 -m unittest discover -s tests -v
 ```
 
-The tests exercise file tools, model selection, shell dispatch, and job control. The live isolation test runs when Bubblewrap and Linux namespaces are available. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` to require it to pass.
+The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI uses scripted model replies and requires real Bubblewrap isolation. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.

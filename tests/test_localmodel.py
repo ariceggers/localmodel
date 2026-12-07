@@ -108,7 +108,8 @@ class LaunchTests(unittest.TestCase):
         self.replies = iter(())
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parents[1])}))
+        self.stack.enter_context(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parents[1]),
+                                                      "XDG_STATE_HOME": str(self.work / "state")}))
         self.stack.enter_context(patch.object(app, "api", side_effect=self.api))
         self.pull = self.stack.enter_context(patch.object(app.subprocess, "run", side_effect=self.download))
         self.stack.enter_context(patch.object(app.shutil, "which", return_value="/bin/ollama"))
@@ -171,6 +172,72 @@ class LaunchTests(unittest.TestCase):
         self.launch("--model", self.model, prompts=["what does this project do?", "/exit"])
         self.assertNotIn("weather", self.messages[1][-1]["content"])
         self.assertIn("print('weather')", self.messages[-1][-1]["content"])
+
+    def test_compact_then_resume_keeps_transcript_and_restores_model(self):
+        self.replies = iter([{"answer": "Checking package paths."}, {"answer": "Remember the cobalt package."}])
+        self.launch("--model", self.model, prompts=["Trace the cobalt package", "/compact", "/exit"])
+        journal, = app.session_paths(app.sessions_dir())
+        self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        self.assertEqual(events[1]["content"], "Trace the cobalt package")
+        self.assertEqual(events[-1]["kind"], "compact")
+        self.config.write_text("hf.co/another/model")
+        self.replies = iter([{"answer": "Continuing."}])
+        self.launch("--resume", journal.stem, prompts=["What's next?", "/exit"])
+        messages = self.messages[-1]
+        self.assertIn("Remember the cobalt package.", str(messages))
+        self.assertIn("previous session was restored", messages[0]["content"].lower())
+        self.assertIn("no shell tool", messages[0]["content"])
+        self.assertEqual(messages[-1]["content"], "What's next?")
+        self.assertEqual(app.session_paths(app.sessions_dir()), [journal])
+        self.assertEqual(self.config.read_text(), "hf.co/another/model")
+
+    def test_resume_repairs_torn_tail_without_replaying_pending_action(self):
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            memory.add("user", "Create marker")
+            memory.add("assistant", '{"action":"write","path":"marker","text":"old action"}')
+            with self.assertRaisesRegex(app.LauncherError, "already open"), app.session("latest"):
+                pass
+        journal, = app.session_paths(app.sessions_dir())
+        with journal.open("ab") as file:
+            file.write(b'{"kind":')
+        self.replies = iter([{"answer": "Awaiting next task."}])
+        self.launch("--resume", prompts=["Where were we?", "/reset", "/exit"])
+        self.assertFalse((self.work / "marker").exists())
+        self.assertIn("old action", str(self.messages[-1]))
+        with app.session("latest") as memory:
+            self.assertEqual(memory.messages, [])
+            self.assertEqual(memory.summary, "")
+        elsewhere = self.work / "other"
+        elsewhere.mkdir()
+        os.chdir(elsewhere)
+        with self.assertRaisesRegex(app.LauncherError, "No saved sessions"):
+            self.launch("--resume")
+        self.assertFalse(app.session_paths(app.sessions_dir()))
+
+    def test_session_listing_is_offline(self):
+        with patch.object(app.shutil, "which", return_value=None):
+            self.launch("--sessions")
+        self.assertFalse(self.messages)
+
+    def test_long_tool_loop_keeps_active_request_and_bounds_prompt_size(self):
+        memory = app.Conversation()
+        prompt = "Keep the public API stable while finding the failing test."
+        memory.add("user", prompt)
+        for i in range(12):
+            memory.add("assistant", json.dumps({"action": "read", "path": f"src/{i}.py"}))
+            memory.add("user", "Tool result: " + "example " * 850)
+        with patch.object(app, "chat", return_value='{"answer":"Earlier files were inspected."}') as summarizer:
+            messages = memory.context(self.model, {"role": "system", "content": app.SYSTEM}, active_prompt=prompt)
+        self.assertGreater(summarizer.call_count, 0)
+        self.assertIn(prompt, str(messages))
+        self.assertIn("Earlier files were inspected.", str(messages))
+        self.assertEqual(messages[-1], memory.messages[-1])
+        self.assertLess(sum(len(m["content"].encode()) + 32 for m in messages), app.PROMPT_BYTES)
+        with patch.object(app, "chat") as summarizer:
+            memory.context(self.model, {"role": "system", "content": app.SYSTEM}, active_prompt=prompt)
+        summarizer.assert_not_called()
 
     def test_shell_observes_failure_then_edit_then_passing_test(self):
         # Exercise real Bash in this temporary test project. Namespace setup is tested separately.
