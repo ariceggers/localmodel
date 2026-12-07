@@ -372,7 +372,7 @@ def prepare(model):
                 pulled = api("pull", {"model": wire_name, "stream": False}, timeout=3600)
                 if pulled.get("status") != "success":
                     raise LauncherError(f"Ollama did not finish pulling the model: {pulled}")
-    print(f"Testing {model.name if isinstance(model, ServerModel) else model} …", flush=True)
+    print(terminal_text(f"Testing {model.name if isinstance(model, ServerModel) else model} …"), flush=True)
     probe = '{"answer":"ready"}'
     reply = chat(model, [{"role": "user", "content": "Reply with exactly this JSON object: " + probe}], 128)
     try:
@@ -1068,7 +1068,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 raise ValueError("For this overview, use the supplied excerpts, read, list, or search.")
             if call["action"] in ("shell", "poll", "stop"):
                 if shell is None:
-                    raise ValueError("Shell tools require launching with --shell.")
+                    raise ValueError("Shell tools require /shell on or the --shell flag.")
                 result = shell.action(call)
                 show_job(result)
             else:
@@ -1372,7 +1372,8 @@ def available_models(base):
     models = api("models", base=base).get("data")
     if not isinstance(models, list):
         raise LauncherError(f"{base}/models did not return a model list.")
-    return sorted(m["id"] for m in models if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"])
+    return sorted(m["id"] for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)
+                  and m["id"] and m["id"].isprintable())
 
 
 COMMAND_HELP = """
@@ -1492,7 +1493,8 @@ class InteractiveChat:
                     self.base, self.name, self.ready = base, name, None
             print("Backend:", self.base or "ollama")
         elif verb == "/models":
-            print("\n".join(available_models(self.base)) or "No models available. Use /model to select one.")
+            ids = available_models(self.base)
+            print(terminal_text("\n".join(ids)) if ids else "No models available. Use /model to select one.")
         elif verb == "/model":
             if argument:
                 self.check(argument, save=True, force=True)
