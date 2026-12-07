@@ -11,6 +11,8 @@ A Linux terminal coding harness for local models. Launch it in a project directo
 | Existing compatible server | Start the application's OpenAI-compatible HTTP server, make a chat model available, and select its API base in localmodel. Configure hardware and context length in the server. |
 | Models | Allow disk space for the selected weights and enough GPU/system memory for inference. The example 7B download is 4.68 GB. The default Ollama context is 8,192 tokens. Use at least that context length with compatible servers. Cached runtimes and models work offline. [Example model sizes](https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF) |
 | Optional shell and benchmarks | Bash at `/bin/bash`, Python at `/usr/bin/python3`, Bubblewrap with `--disable-userns`, and permission to create Linux namespaces. Install the build tools your project needs. Ripgrep is optional. |
+| Change review | Git 2.31+ and a Git working tree. Model-based review also needs a working inference backend. |
+| Optional MCP tools | The shell dependencies above and an installed stdio server that can run inside the project sandbox. |
 
 ## Install
 
@@ -46,6 +48,8 @@ Open a terminal in the project you want to work on and run `localmodel`. A promp
 | `/backend`, `/backend NAME_OR_URL` | Show or select the inference backend. |
 | `/models`, `/model ID`, `/test` | List available models, select one, or rerun its readiness check. |
 | `/sessions`, `/resume [ID]` | List and restore project sessions. |
+| `/diff`, `/review [FOCUS]` | Show local Git changes or ask the model for a read-only review. |
+| `/mcp`, `/mcp connect PROGRAM [ARG ...]`, `/mcp off` | Inspect, connect, or disconnect a local tools server. |
 | `/shell on`, `/shell off` | Start isolated Bash or stop its jobs and disable it. |
 | `/bench [RUNS] [REPORT]` | Benchmark the selected model in disposable projects. |
 | `/version`, `/update [VERSION]` | Print the launcher version or install a release. Restart after updating. |
@@ -128,6 +132,31 @@ Search for the literal "def run_turn(" and tell me which file and line define it
 ```
 
 The model can search without `--shell`. It supplies a case-sensitive literal and an optional directory, which defaults to the project root. Each match includes a workspace-relative path, a 1-based line number, and a text excerpt. Search skips hidden entries, common dependency and build directories, binary files, and files over 1 MiB. Each call returns up to 25 matching lines and reports when it reaches a scan or result limit. A narrower query or directory can help.
+
+## Inspect and review changes
+
+Type `/diff` to see staged patches, unstaged patches, and untracked file excerpts under the launch directory. It runs offline, including before the first commit, and shows changes from every author. Each tracked patch section is capped at 24 KiB. Untracked output covers up to 24 paths with 2 KiB per text file. The launcher uses Git's stored blobs and built-in conversions. Projects using custom clean filters or text conversion programs can see different output from their usual Git client.
+
+Type `/review` or `/review error handling` to send the changes to the selected model. It receives up to 6,000 bytes of patch context and can list, read, or search for more evidence. File edits, Bash, and MCP calls are disabled for the review turn. Use `/trace` afterward to inspect what the model checked. A clean working tree needs no inference.
+
+## Project instructions
+
+Put a regular `AGENTS.md` file in the directory where you launch the harness. For example, it can say “Run `python3 -m unittest discover -s tests` before reporting an edit complete.” The launcher rereads up to 3 KiB for each chat turn, including resumed sessions. It looks only in the launch directory and skips symlinks. Type `/prompt` to inspect the active instructions. Edit `AGENTS.md` to update project conventions without reinstalling the launcher.
+
+## Connect a local MCP server
+
+Enable the shell sandbox and start a server by giving its program and arguments. From a checkout of this repository, try the included Python symbol lookup server.
+
+```text
+/shell on
+/mcp connect /usr/bin/python3 examples/python_symbols.py
+/mcp
+Use the python_symbols tool on examples/python_symbols.py and report its functions and line numbers.
+/trace
+/mcp off
+```
+
+The server runs inside the same Bubblewrap profile as a shell job. It can edit the project and gets private temporary storage and an isolated network. Install its dependencies before connecting. The harness supports one tools server per session over stdio, discovers its tool schemas, and sends text or structured results to the selected model. Closing the launcher, switching sessions, or disabling the shell disconnects it. Start it again when you resume. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ## Inspect and edit the system prompt
 
