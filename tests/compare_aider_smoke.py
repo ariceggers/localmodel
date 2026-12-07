@@ -2,6 +2,7 @@
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import hashlib
 from pathlib import Path
 import runpy
 import subprocess
@@ -19,6 +20,9 @@ def main(aider):
     new = bench["focus"](bench["git"]("show", issue.fix + ":localmodel"), issue.symbols).rstrip()
     model = "qwen2.5-coder:7b"
     requests = []
+    budget = next(i for i in bench["ISSUES"] if i.name == "context-budget")
+    reference = bench["focus"](bench["git"]("show", budget.fix + ":localmodel"), budget.symbols)
+    revision_prompts = []
 
     class Server(BaseHTTPRequestHandler):
         def reply(self, body):
@@ -45,8 +49,25 @@ def main(aider):
             else:
                 requests.append(payload)
                 if payload.get("format") == "json":
-                    action = {"action": "write", "path": "focus.py", "text": new + "\n"}
-                    answer = json.dumps(action if len(requests) == 1 else {"answer": "Updated focus.py."})
+                    messages = payload["messages"]
+                    prompt = messages[-1]["content"]
+                    action = {"answer": "Finished."}
+                    if prompt.startswith(budget.request):
+                        revision_prompts.append(prompt)
+                        header = "def excerpt(text, limit):\n"
+                        if "Review the draft" not in prompt:
+                            action = {"action": "edit", "path": "focus.py", "old": header,
+                                      "new": header + "    # Shared draft.\n"}
+                        elif bench["PUBLIC_EXAMPLE"] in prompt:
+                            if sum(bench["PUBLIC_EXAMPLE"] in p for p in revision_prompts) == 1:
+                                # This repairs only the public example, leaving private cases broken.
+                                action = {"action": "edit", "path": "focus.py", "old": header,
+                                          "new": header + '    if limit == 0:\n        return ""\n'}
+                            else:
+                                action = {"action": "write", "path": "focus.py", "text": reference}
+                    elif len(requests) == 1:
+                        action = {"action": "write", "path": "focus.py", "text": new + "\n"}
+                    answer = json.dumps(action)
                 else:
                     answer = "focus.py\n```python\n<<<<<<< SEARCH\n" + old + "\n=======\n" + new + "\n>>>>>>> REPLACE\n```"
             self.reply({"model": model, "created_at": "2025-01-01T00:00:00Z", "done": True, "done_reason": "stop",
@@ -74,6 +95,25 @@ def main(aider):
                                      and p["options"]["temperature"] == 0 and p["options"]["num_predict"] == 2048
                                      for p in calls), [(p["model"], p.get("options")) for p in calls]
                 print(f"{tool}: same model parameters; reference patch passed")
+            folder = Path(temp) / "paired"
+            subprocess.run([sys.executable, str(bench["SCRIPT"]), "--feedback-pairs", "2",
+                            "--aider", "/no-such-aider", "--output", str(folder)], check=True)
+            report = json.loads((folder / "report.json").read_text())
+            trials = report["trials"]
+            assert [t["condition"] for t in trials] == ["draft", "control", "feedback", "draft", "feedback", "control"]
+            assert [t["public_passed"] for t in trials] == [False, False, True, False, True, False]
+            assert report["pair_outcomes"] == {"both": 0, "control_only": 0, "feedback_only": 1, "neither": 1, "incomplete": 0}
+            assert len(revision_prompts) == len(trials)
+            for entry, prompt in zip(trials, revision_prompts):
+                assert all(test.split(".")[-1] not in prompt for test in budget.tests)
+                feedback = entry["condition"] == "feedback"
+                assert (bench["PUBLIC_EXAMPLE"] in prompt) == feedback
+                assert ("expected an empty string, got" in prompt and "Exit 1" in prompt) == feedback
+                if entry["condition"] != "draft":
+                    draft = folder / f"context-budget-localmodel-{entry['pair']:02d}-draft" / "focus.py"
+                    assert b"# Shared draft." in draft.read_bytes()
+                    assert hashlib.sha256(draft.read_bytes()).hexdigest() == entry["initial_sha256"]
+            print("Paired revisions used identical drafts and isolated public feedback from private grading.")
         finally:
             server.shutdown()
             thread.join()

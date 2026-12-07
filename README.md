@@ -138,6 +138,16 @@ python3 benchmarks/compare_aider.py --tool localmodel --case context-budget --mo
 
 Results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in a timestamped directory. Override it with `--output NEW_DIRECTORY`. `report.json` records model digest, hardware, versions, commits, wall time, process status, and patch scores after each trial. Each tool has its own log, proposed patch when available, and test output. Timing includes client startup and excludes model preparation and grading. Compare both scores and logs. A single run is ten attempts on five issues. Results stay on your machine.
 
+#### Measure whether a failing example helps
+
+```bash
+python3 benchmarks/compare_aider.py --feedback-pairs 3 --model qwen2.5-coder:7b
+```
+
+This runs nine localmodel sessions on the historical `context-budget` issue. For each pair, the model writes one draft. Two new sessions then revise identical copies with the same request and time limit. The feedback session also sees the Python check for `excerpt("café", 0) == ""` and its actual output on that draft. The control session receives only the revision request. The runner alternates which revision goes first. Use `--tool aider --aider /path/to/aider` to run the same experiment with Aider.
+
+The runner reinserts each valid submission into the historical launcher and executes the public example inside a fresh Bubblewrap sandbox. It grades the patch separately with the two original private tests. `report.json` records the starting file hash, public result and private score for each attempt. `pair_outcomes` counts pairs where both revisions passed, only the control passed, only the feedback revision passed, or neither passed. An interrupted client or an ungradable initial draft makes the pair incomplete. Each attempt directory keeps its submitted file and public output when available. Three pairs are a small sample on one issue.
+
 ## Working in a project
 
 The assistant can list, search, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
