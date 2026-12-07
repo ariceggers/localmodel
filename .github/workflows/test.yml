@@ -26,6 +26,35 @@ jobs:
           test -x "$XDG_DATA_HOME/localmodel/ollama/v0.40.18/amd64/bin/ollama"
           curl --fail --silent http://127.0.0.1:11434/api/version | python3 -c 'import json, sys; assert json.load(sys.stdin)["version"] == "0.40.18"'
           printf '%s\n' '/backend http://127.0.0.1:11434/v1' /models /exit | ./localmodel | grep -F 'No models available'
+      - name: Review a change with a local CPU model
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 12
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/review-config
+          XDG_STATE_HOME: ${{ runner.temp }}/review-state
+        run: |
+          curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
+            -d '{"model":"qwen2.5-coder:1.5b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
+          project=$(mktemp -d)
+          cd "$project"
+          git init --quiet
+          printf '%s\n' 'def ratio(total, count):' '    return total / count' > metrics.py
+          git add metrics.py
+          git -c user.name=CI -c user.email=ci@example.com commit -qm 'Add ratio calculation'
+          sed -i 's@return total / count@return total / 0@' metrics.py
+          printf '%s\n' '/backend http://127.0.0.1:11434/v1' '/model qwen2.5-coder:1.5b' /review /trace /exit \
+            | "$GITHUB_WORKSPACE/localmodel" | tee "$RUNNER_TEMP/review.log"
+          grep -F 'Outcome: answered' "$RUNNER_TEMP/review.log"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          journal, = Path(os.environ["XDG_STATE_HOME"]).rglob("*.jsonl")
+          events = [json.loads(line) for line in journal.read_text().splitlines()]
+          replies = [event["content"] for event in events if event["kind"] == "message" and event["role"] == "assistant"]
+          finding = json.loads(replies[-1])["answer"]
+          assert "metrics.py" in finding and re.search(r"zero|/\s*0|by 0", finding, re.I), finding
+          assert Path("metrics.py").read_text() == "def ratio(total, count):\n    return total / 0\n"
+          PY
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

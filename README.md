@@ -11,6 +11,8 @@ A Linux terminal coding harness for local models. Launch it in a project directo
 | Existing compatible server | Start the application's OpenAI-compatible HTTP server, make a chat model available, and select its API base in localmodel. Configure hardware and context length in the server. |
 | Models | Allow disk space for the selected weights and enough GPU/system memory for inference. The example 7B download is 4.68 GB. The default Ollama context is 8,192 tokens. Use at least that context length with compatible servers. Cached runtimes and models work offline. [Example model sizes](https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF) |
 | Optional shell and benchmarks | Bash at `/bin/bash`, Python at `/usr/bin/python3`, Bubblewrap with `--disable-userns`, and permission to create Linux namespaces. Install the build tools your project needs. Ripgrep is optional. |
+| Change review | Git 2.31+ and a Git working tree. Model-based review also needs a working inference backend. |
+| Optional MCP tools | The shell dependencies above and an installed stdio server that can run inside the project sandbox. |
 
 ## Install
 
@@ -46,6 +48,8 @@ Open a terminal in the project you want to work on and run `localmodel`. A promp
 | `/backend`, `/backend NAME_OR_URL` | Show or select the inference backend. |
 | `/models`, `/model ID`, `/test` | List available models, select one, or rerun its readiness check. |
 | `/sessions`, `/resume [ID]` | List and restore project sessions. |
+| `/diff`, `/review [FOCUS]` | Show local Git changes or ask the model for a read-only review. |
+| `/mcp`, `/mcp connect PROGRAM [ARG ...]`, `/mcp off` | Inspect, connect, or disconnect a local tools server. |
 | `/shell on`, `/shell off` | Start isolated Bash or stop its jobs and disable it. |
 | `/bench [RUNS] [REPORT]` | Benchmark the selected model in disposable projects. |
 | `/version`, `/update [VERSION]` | Print the launcher version or install a release. Restart after updating. |
@@ -57,7 +61,7 @@ The CLI also accepts `-m/--model`, `--test-only`, `--shell`, `--sessions`, `--re
 
 **Ollama (default).** On first model use, localmodel checks for the server on `127.0.0.1:11434`. If necessary, it starts Ollama from your PATH or installs the pinned official Linux runtime under `${XDG_DATA_HOME:-~/.local/share}/localmodel/ollama/`. Managed installation checks the archive's SHA-256 and needs no sudo, service registration, or interactive installer. Allow space for the compressed archive and extracted libraries. Ollama continues to own the model cache, including any `OLLAMA_MODELS` setting on its server. The readiness check verifies a JSON reply and positive GPU memory allocation. [Upstream runtime release](https://github.com/ollama/ollama/releases/tag/v0.40.18)
 
-**Existing model servers.** Select a preset or enter the server’s API base. The launcher uses `GET /models` and `POST /chat/completions` under that base. Models must accept chat messages and return the requested JSON. The server manages downloads, model loading, and GPU placement. Verify GPU offload in that application. [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) · [vLLM](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)
+**Existing model servers.** Select a preset or enter the server’s API base. The launcher uses `GET /models` and `POST /chat/completions` under that base. Models must accept chat messages and return the requested JSON. The harness requests JSON mode and falls back to prompt-only formatting when the server explicitly rejects it. Three consecutive malformed replies stop a request. Use `/trace` to inspect their excerpts. The server manages downloads, model loading, and GPU placement. Verify GPU offload in that application. [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) · [vLLM](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)
 
 | Command | API base |
 | --- | --- |
@@ -129,6 +133,31 @@ Search for the literal "def run_turn(" and tell me which file and line define it
 
 The model can search without `--shell`. It supplies a case-sensitive literal and an optional directory, which defaults to the project root. Each match includes a workspace-relative path, a 1-based line number, and a text excerpt. Search skips hidden entries, common dependency and build directories, binary files, and files over 1 MiB. Each call returns up to 25 matching lines and reports when it reaches a scan or result limit. A narrower query or directory can help.
 
+## Inspect and review changes
+
+Type `/diff` to see staged patches, unstaged patches, and untracked file excerpts under the launch directory. It runs offline, including before the first commit, and shows changes from every author. Each tracked patch section is capped at 24 KiB. Untracked output covers up to 24 paths with 2 KiB per text file. The launcher uses Git's stored blobs and built-in conversions. Projects using custom clean filters or text conversion programs can see different output from their usual Git client.
+
+Type `/review` or `/review error handling` to send the changes to the selected model. It receives up to 6,000 bytes of patch context and can list, read, or search for more evidence. If the model repeats an inspection or asks for a ninth one, the harness uses the collected evidence for a final response. File edits, Bash, and MCP calls are disabled for the review turn. Use `/trace` afterward to inspect what the model checked. A clean working tree needs no inference.
+
+## Project instructions
+
+Put a regular `AGENTS.md` file in the directory where you launch the harness. For example, it can say “Run `python3 -m unittest discover -s tests` before reporting an edit complete.” The launcher rereads up to 3 KiB for each chat turn, including resumed sessions. It looks only in the launch directory and skips symlinks. Type `/prompt` to inspect the active instructions. Edit `AGENTS.md` to update project conventions without reinstalling the launcher.
+
+## Connect a local MCP server
+
+Enable the shell sandbox and start a server by giving its program and arguments. From a checkout of this repository, try the included Python symbol lookup server.
+
+```text
+/shell on
+/mcp connect /usr/bin/python3 examples/python_symbols.py
+/mcp
+Use the python_symbols tool on examples/python_symbols.py and report its functions and line numbers.
+/trace
+/mcp off
+```
+
+The server runs inside the same Bubblewrap profile as a shell job. It can edit the project and gets private temporary storage and an isolated network. Install its dependencies before connecting. Each session supports one MCP tool server over stdio, discovers its tool schemas, and sends text or structured results to the selected model. Closing the launcher, switching sessions, or disabling the shell disconnects it. Start it again when you resume. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+
 ## Inspect and edit the system prompt
 
 For an ordinary chat turn, the launcher sends your input as a user message. Its instructions go in a separate system message before the conversation history. When the model calls a tool, the launcher sends the result back in a follow-up message. The chat instructions live in two strings in the [launcher source](./localmodel).
@@ -136,7 +165,7 @@ For an ordinary chat turn, the launcher sends your input as a user message. Its 
 - `SYSTEM` tells the model how to inspect files, request tools with JSON, and return a final answer.
 - `SHELL_INSTRUCTIONS` adds the Bash, poll, and stop actions when you enable Bash with `/shell on` or `--shell`. In file-only mode the launcher adds the sentence `You have no shell tool.`
 
-At `you>`, enter `/prompt` to see the exact system message for this session. To inspect both source strings from your terminal, run this command.
+At `you>`, enter `/prompt` to see the system message for the next ordinary request, including project guidance and connected MCP tools. To inspect both source strings from your terminal, run this command.
 
 ```bash
 sed -n -e '/^SYSTEM = """/,/"""$/p' -e '/^SHELL_INSTRUCTIONS = """/,/"""$/p' "$(command -v localmodel)"
@@ -157,7 +186,7 @@ nano '+/SYSTEM = """' ./localmodel
 install -Dm755 localmodel "$HOME/.local/bin/localmodel"
 ```
 
-Other model inputs depend on the command. `/overview` sends a generated user request with file excerpts. Compaction uses a separate summarization prompt in `Conversation.context`. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
+Other model inputs depend on the command. `/overview` and `/review` use a read-only system message. They supply project excerpts and Git changes respectively. Compaction uses a separate summarization prompt in `Conversation.context`. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
 
 ## Resume a session
 
@@ -202,7 +231,7 @@ Commands return combined stdout and stderr, a job ID, and an exit code on comple
 python3 -m unittest discover -s tests -v
 ```
 
-The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI exercises the compatible HTTP API with scripted replies and runs real Bubblewrap isolation. Pull requests and releases also start a fresh managed Ollama installation and check model discovery through both APIs. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
+The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI exercises the compatible HTTP API with scripted replies and runs real Bubblewrap isolation. Pull requests and releases start a fresh managed Ollama installation and check model discovery through both APIs. On pull requests, Qwen2.5-Coder 1.5B also reviews a small Python change on CPU. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
 
 ## Cut a release
 

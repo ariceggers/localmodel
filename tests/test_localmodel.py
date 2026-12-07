@@ -90,7 +90,253 @@ class UpdateTests(unittest.TestCase):
         fetch.assert_not_called()
 
 
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.repo = temp / "repo"
+        self.repo.mkdir()
+        self.work = self.repo / "project"
+        self.work.mkdir()
+        self.root = os.open(self.work, app.DIRECTORY)
+        self.addCleanup(os.close, self.root)
+        self.stack.enter_context(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(temp / "config"),
+                                                        "XDG_STATE_HOME": str(temp / "state")}))
+        self.git("init", "-q")
+
+    def git(self, *args):
+        return app.subprocess.run(["git", "-c", "user.email=author@example.com", "-c", "user.name=Author",
+                                   *args], cwd=self.repo, capture_output=True, check=True)
+
+    def test_scoped_diff_covers_index_worktree_and_new_files(self):
+        source = self.work / "a.py"
+        source.write_text("base\n")
+        (self.repo / ".gitignore").write_text("ignored\n")
+        (self.repo / "other").write_text("base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.assertEqual(app.workspace_diff(self.root), "")
+        self.git("update-index", "--split-index")
+        source.write_text("staged\n")
+        self.git("add", "project/a.py")
+        source.write_text("working\n")
+        (self.work / "new file").write_text("new content\n")
+        (self.work / "ignored").write_text("ignored content")
+        (self.repo / "other").write_text("outside content\n")
+        (self.work / "link").symlink_to(self.repo / "other")
+        self.git("config", "diff.external", "false")
+        result = app.workspace_diff(self.root)
+        self.assertIn("Staged\n", result)
+        self.assertIn("Unstaged\n", result)
+        self.assertIn("-base\n+staged", result)
+        self.assertIn("-staged\n+working", result)
+        self.assertIn("+new content", result)
+        self.assertIn("'link'\n[binary, unavailable, or non-regular file]", result)
+        self.assertNotIn("outside content", result)
+        self.assertNotIn("ignored content", result)
+
+    def test_unborn_repository_and_bounded_diff(self):
+        (self.work / "large").write_text("some text\n" * 8000)
+        self.git("add", ".")
+        result = app.workspace_diff(self.root)
+        self.assertIn("new file mode", result)
+        self.assertIn("[patch truncated]", result)
+        self.assertLess(len(result), 25000)
+
+    def test_respects_global_ignore_file_and_workspace_line_endings(self):
+        settings = self.repo.parent / "gitconfig"
+        ignores = self.repo.parent / "global-ignore"
+        ignores.write_text("private.env\n")
+        settings.write_text(f"[core]\nexcludesFile = {ignores}\nautocrlf = true\n")
+        (self.work / "private.env").write_text("private content")
+        source = self.work / "main.txt"
+        source.write_bytes(b"line\r\n")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(settings)}):
+            self.git("add", "project/main.txt")
+            self.git("commit", "-qm", "base")
+            self.assertEqual(app.workspace_diff(self.root), "")
+            source.write_bytes(b"edit\r\n")
+            changes = app.workspace_diff(self.root)
+            self.assertIn("+edit", changes)
+            self.assertNotIn("private", changes)
+
+    def test_instructions_refresh_and_stay_in_launch_directory(self):
+        instructions = self.work / "AGENTS.md"
+        (self.repo / "AGENTS.md").write_text("outside guidance")
+        instructions.symlink_to(self.repo / "AGENTS.md")
+        self.assertNotIn("outside guidance", app.system_message(None, False, self.root)["content"])
+        instructions.unlink()
+        instructions.write_text("Use unittest.\n" + "é" * 4000)
+        first = app.system_message(None, False, self.root)["content"]
+        self.assertIn("Use unittest.", first)
+        self.assertIn("truncated", first)
+        instructions.write_text("Use pytest now.")
+        self.assertIn("Use pytest now.", app.system_message(None, True, self.root)["content"])
+
+    def test_edit_diff_review_and_read_only_enforcement(self):
+        source = self.work / "maths.py"
+        source.write_text("total = 1 + 2\n")
+        (self.work / "AGENTS.md").write_text("Cite the affected line.")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        replies = iter([{"action": "edit", "path": "maths.py", "old": "1 + 2", "new": "1 / 0"},
+                        {"answer": "Edited maths.py."}, {"action": "delete", "path": "maths.py"},
+                        {"action": "mcp", "name": "example"}, {"action": "shell", "command": "pwd"},
+                        {"action": "read", "path": "maths.py"}, {"answer": "maths.py:1 divides by zero."}])
+        requests = []
+        def chat(model, messages, **kwargs):
+            requests.append(messages)
+            return json.dumps(next(replies))
+        old = Path.cwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, old)
+        with contextlib.closing(app.InteractiveChat(self.root)) as cli, patch.object(cli, "check", return_value="demo"), \
+                patch.object(app, "chat", side_effect=chat), contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.command("/review")
+            self.assertFalse(requests)
+            cli.command("Change the expression to 1 / 0")
+            cli.command("/diff")
+            cli.command("/review arithmetic")
+            cli.command("/trace")
+            self.assertIn("Cite the affected line.", requests[2][0]["content"])
+            self.assertIn("Review focus: arithmetic", requests[2][-1]["content"])
+            self.assertIn("+total = 1 / 0", requests[2][-1]["content"])
+            self.assertIn("only allows read", requests[3][-1]["content"])
+            self.assertIn("only allows read", requests[4][-1]["content"])
+            self.assertIn("only allows read", requests[5][-1]["content"])
+            self.assertIn("maths.py:1 divides by zero.", output.getvalue())
+            self.assertEqual(len(requests), 7)
+            self.assertEqual(source.read_text(), "total = 1 / 0\n")
+            self.assertEqual(cli.memory.last_trace["request"], "/review arithmetic")
+            self.assertEqual(cli.memory.last_trace["events"][0]["action"], "diff")
+
+    def test_protocol_repair_and_early_exit_leave_a_trace(self):
+        memory = app.Conversation()
+        with patch.object(app, "chat", return_value="ordinary prose") as chat, self.assertRaisesRegex(app.LauncherError, "three"):
+            app.workspace_request("demo", self.root, None, memory, "Inspect this project")
+        self.assertEqual(chat.call_count, 3)
+        self.assertEqual(memory.last_trace["events"][-1]["reply_excerpt"], "ordinary prose")
+        with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
+
+    def test_duplicate_read_finishes_review_with_the_collected_evidence(self):
+        (self.work / "metrics.py").write_text("return 1 / 0\n")
+        read = '{"action":"read","path":"metrics.py"}'
+        memory = app.Conversation()
+        trace = []
+        with patch.object(app, "chat", side_effect=[read, read, "metrics.py divides by zero."]) as chat, \
+                patch.object(app, "perform", wraps=app.perform) as perform, contextlib.redirect_stdout(io.StringIO()):
+            answer = app.run_turn("demo", self.root, None, memory, "Review the changes", read_only=True, trace=trace)
+        perform.assert_called_once()
+        self.assertTrue(chat.call_args.kwargs["plain_text"])
+        self.assertIn("return 1 / 0", chat.call_args.args[1][-1]["content"])
+        self.assertIn("Review the changes", chat.call_args.args[1][-1]["content"])
+        self.assertEqual(trace[-1]["reason"], "repeated inspection")
+        self.assertEqual(json.loads(memory.messages[-1]["content"])["answer"], answer)
+
+
+class McpTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.root = os.open(self.work, app.DIRECTORY)
+        self.addCleanup(os.close, self.root)
+        (self.work / "server.py").write_bytes((script.parent / "examples/python_symbols.py").read_bytes())
+        (self.work / "calc.py").write_text("async def total():\n    return 4\n")
+        self.command = ["/usr/bin/python3", "server.py"]
+
+    def test_stdio_tool_loop_and_cleanup_on_shell_off(self):
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                contextlib.closing(app.InteractiveChat(self.root)) as cli, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(app.LauncherError, "/shell on"):
+                cli.command("/mcp connect " + " ".join(self.command))
+            cli.command("/shell on")
+            cli.command("/mcp connect " + " ".join(self.command))
+            server = cli.mcp
+            replies = ['{"action":"mcp_list"}', '{"action":"mcp_schema","name":"python_symbols"}',
+                       '{"action":"mcp","name":"python_symbols","arguments":{"path":"calc.py"}}',
+                       '{"answer":"total is on line 1."}']
+            with patch.object(app, "chat", side_effect=replies) as chat:
+                answer = app.run_turn("model", self.root, cli.shell, cli.memory, "Find the functions", mcp=server)
+            self.assertEqual(answer, "total is on line 1.")
+            self.assertIn("1 total", chat.call_args.args[1][-1]["content"])
+            self.assertTrue(server.action({"action": "mcp", "name": "python_symbols",
+                                          "arguments": {"path": "absent.py"}})["isError"])
+            self.assertIn("python_symbols", app.system_message(cli.shell, False, self.root, server)["content"])
+            cli.command("/shell off")
+            self.assertIsNone(cli.mcp)
+            self.assertIsNotNone(server.process.poll())
+
+    def test_stalled_or_invalid_server_is_closed(self):
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                contextlib.closing(app.ShellSession(self.root)) as shell, patch.object(app.McpServer, "timeout", 0.2):
+            with self.assertRaisesRegex(app.LauncherError, "timed out"):
+                app.McpServer(shell, ["/usr/bin/python3", "-c", "import time; time.sleep(5)"])
+            with self.assertRaisesRegex(app.LauncherError, "response ID"):
+                app.McpServer(shell, ["/usr/bin/python3", "-c", """print('{"jsonrpc":"2.0","id":8,"result":{}}')"""])
+
+    def test_paginated_catalog_ping_and_structured_result(self):
+        source = '''
+import json, sys
+def send(**msg):
+    print(json.dumps({"jsonrpc": "2.0", **msg}), flush=True)
+def recv():
+    return json.loads(sys.stdin.readline())
+msg = recv()
+send(id=msg["id"], result={"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}})
+assert recv()["method"] == "notifications/initialized"
+for i, name in enumerate(["first", "second"]):
+    msg = recv()
+    assert msg["method"] == "tools/list"
+    assert msg["params"] == ({} if i == 0 else {"cursor": "next"})
+    page = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+    if i == 0:
+        page["nextCursor"] = "next"
+        send(id="ping", method="ping")
+        assert recv()["result"] == {}
+    send(id=msg["id"], result=page)
+msg = recv()
+assert msg["params"] == {"name": "second", "arguments": {}}
+send(id=msg["id"], result={"content": [], "structuredContent": {"answer": 42}})
+'''
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                contextlib.closing(app.ShellSession(self.root)) as shell, \
+                contextlib.closing(app.McpServer(shell, ["/usr/bin/python3", "-c", source])) as server:
+            self.assertEqual(list(server.tools), ["first", "second"])
+            self.assertEqual(json.loads(server.action({"action": "mcp", "name": "second"})["text"]), {"answer": 42})
+
+    def test_real_sandbox_server(self):
+        try:
+            shell = app.ShellSession(self.root)
+        except app.LauncherError as exc:
+            if os.environ.get("LOCALMODEL_REQUIRE_SANDBOX_TEST") == "1":
+                raise
+            self.skipTest(str(exc))
+        with contextlib.closing(shell), contextlib.closing(app.McpServer(shell, self.command)) as server:
+            self.assertEqual(server.action({"action": "mcp", "name": "python_symbols",
+                                           "arguments": {"path": "calc.py"}})["text"], "1 total")
+
+
 class BackendTests(unittest.TestCase):
+    def test_json_mode_falls_back_only_on_explicit_format_rejection(self):
+        model = app.ServerModel("http://127.0.0.1:1234/v1", "format-test")
+        reply = {"choices": [{"message": {"content": '{"answer":"ok"}'}}]}
+        unsupported = app.ApiError(model.base, "chat/completions", 400, "Unsupported response_format type")
+        self.addCleanup(app.MODELS_WITHOUT_JSON_MODE.discard, model)
+        with patch.object(app, "api", side_effect=[unsupported, reply, reply]) as api:
+            app.chat(model, [])
+            app.chat(model, [])
+        payloads = [request.args[1] for request in api.call_args_list]
+        self.assertEqual(payloads[0]["response_format"], {"type": "json_object"})
+        self.assertNotIn("response_format", payloads[1])
+        self.assertNotIn("response_format", payloads[2])
+        with patch.object(app, "api", side_effect=app.ApiError(model.base, "chat/completions", 401, "unauthorized")) as api:
+            with self.assertRaises(app.ApiError):
+                app.chat(model, [])
+            api.assert_called_once()
+
     def test_cli_chat_with_http_server(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from threading import Thread

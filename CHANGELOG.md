@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.3.0
+
+- Inspect staged, unstaged, and untracked changes with `/diff`. Use `/review [focus]` for a read-only model review.
+- Apply workspace conventions from `AGENTS.md` to each turn and inspect them with `/prompt`.
+- Request JSON mode on compatible servers. Trace and stop after three consecutive malformed model replies.
+- Connect a sandboxed stdio MCP tools server with `/mcp connect`. The repository includes a Python symbol lookup server.
+
 ## v0.2.0
 
 - Open the interactive prompt before inference starts. Select a model, test it, switch shell permissions, browse sessions, resume, benchmark, and update with slash commands.
