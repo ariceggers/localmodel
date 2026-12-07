@@ -133,10 +133,14 @@ def local_worker(model):
     root = os.open(".", app.DIRECTORY)
     try:
         trace, usage = [], Counter()
-        answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), sys.stdin.read(),
-                              trace=trace, usage=usage)
-        print(json.dumps({"outcome": "answered" if answer is not None else "turn limit", "events": trace, "usage": usage}))
-        return 0 if answer is not None else 1
+        try:
+            answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), sys.stdin.read(),
+                                  trace=trace, usage=usage)
+            outcome = "answered" if answer is not None else "turn limit"
+        except app.LauncherError as exc:
+            outcome = f"failed: {exc}"
+        print(json.dumps({"outcome": outcome, "events": trace, "usage": usage}))
+        return 0 if outcome == "answered" else 1
     finally:
         os.close(root)
 
@@ -230,6 +234,7 @@ def main():
     parser.add_argument("--verify", action="store_true", help="Verify the broken and fixed controls, without inference.")
     parser.add_argument("--model", default="qwen2.5-coder:7b", help="Native Ollama tag shared by both tools.")
     parser.add_argument("--aider", default="aider", help="Path to the Aider executable.")
+    parser.add_argument("--tool", choices=("localmodel", "aider"), help="Run only this client (default: both).")
     parser.add_argument("--case", choices=[issue.name for issue in ISSUES], help="Run one issue.")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
@@ -245,10 +250,13 @@ def main():
         model = app.model_name(name)
     else:
         model = app.model_name("ollama:" + name.removeprefix("ollama:")).removeprefix("ollama:")
-    aider = shutil.which(args.aider)
-    if not aider:
-        parser.error("Install aider-chat and pass --aider /path/to/venv/bin/aider.")
-    aider = str(Path(aider).resolve())
+    clients = [args.tool] if args.tool else ["localmodel", "aider"]
+    aider = None
+    if "aider" in clients:
+        aider = shutil.which(args.aider)
+        if not aider:
+            parser.error("Install aider-chat and pass --aider /path/to/venv/bin/aider, or use --tool localmodel.")
+        aider = str(Path(aider).resolve())
     output = args.output or app.data_path("XDG_STATE_HOME", ".local/state", "comparisons") / time.strftime("%Y%m%d-%H%M%S")
     if output.exists():
         parser.error(f"Choose a new output directory: {output}")
@@ -257,7 +265,7 @@ def main():
         inputs(issue)
     with app.bench_workspace({}) as root:
         app.ShellSession(root).close()
-    aid_version = subprocess.check_output([aider, "--version"], text=True).strip()
+    aid_version = subprocess.check_output([aider, "--version"], text=True).strip() if aider else None
     gpu = app.prepare("ollama:" + model)
     server_model = next(m for m in app.api("tags")["models"] if app.same_model(m, model))
     if not server_model.get("digest"):
@@ -265,14 +273,14 @@ def main():
     report = {"model": model, "digest": server_model["digest"], "model_details": server_model.get("details"),
               "gpu_allocation": gpu, "nvidia": app.nvidia_inventory(), "ollama": app.api("version")["version"],
               "localmodel": app.VERSION, "aider": aid_version, "suite_commit": git("rev-parse", "HEAD").strip(),
-              "context_tokens": app.CONTEXT, "timeout_seconds": args.timeout, "trials": []}
+              "tools": clients, "context_tokens": app.CONTEXT, "timeout_seconds": args.timeout, "trials": []}
     output.mkdir(parents=True)
     report_file = output / "report.json"
     app.save_text(report_file, json.dumps(report, indent=2) + "\n")
     print(f"Results: {output.resolve()}", flush=True)
     for index, issue in enumerate(issues):
         base, source, tests = inputs(issue)
-        for tool in (("aider", "localmodel") if index % 2 else ("localmodel", "aider")):
+        for tool in (reversed(clients) if index % 2 else clients):
             print(f"{issue.name}: running {tool}", flush=True)
             record = next((m for m in app.api("tags")["models"] if app.same_model(m, model)), {})
             if record.get("digest") != report["digest"]:
@@ -282,7 +290,7 @@ def main():
             print(f"  tests {'PASS' if entry['passed'] else 'FAIL'} | {entry['seconds']}s | {entry['agent_status']}", flush=True)
             report["trials"].append(entry)
             app.save_text(report_file, json.dumps(report, indent=2) + "\n")
-    for tool in ("localmodel", "aider"):
+    for tool in clients:
         entries = [e for e in report["trials"] if e["tool"] == tool]
         print(f"{tool}: {sum(e['passed'] for e in entries)}/{len(entries)} patches passed")
     if any(e["agent_status"] != "completed" for e in report["trials"]):

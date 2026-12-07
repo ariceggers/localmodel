@@ -130,11 +130,19 @@ The default model is `qwen2.5-coder:7b`. The runner starts or reuses local Ollam
 
 The five cases cover search line numbering, UTF-8 context budgets, the repair grader, Git ignore rules, and malformed model replies. To fit small context windows, both clients receive the same editable definitions extracted from the historical launcher and the same issue text. The localmodel trial uses its file-tool loop. Aider uses diff edits with automatic lint, tests, and shell suggestions disabled. Neither receives the regression tests. The grader reinserts edits in the starting launcher and runs two original tests in a fresh Bubblewrap sandbox. `--verify` checks that every baseline reproduces its defect and every reference edit passes. This measures focused repairs with file locations supplied.
 
+To rerun a single localmodel trial after changing the harness, use the same model tag as the earlier report. This command only requires localmodel's benchmark dependencies.
+
+```bash
+python3 benchmarks/compare_aider.py --tool localmodel --case context-budget --model qwen2.5-coder:7b
+```
+
 Results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in a timestamped directory. Override it with `--output NEW_DIRECTORY`. `report.json` records model digest, hardware, versions, commits, wall time, process status, and patch scores after each trial. Each tool has its own log, proposed patch when available, and test output. Timing includes client startup and excludes model preparation and grading. Compare both scores and logs. A single run is ten attempts on five issues. Results stay on your machine.
 
 ## Working in a project
 
 The assistant can list, search, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
+
+An edit replaces one exact occurrence of the supplied text. A missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. After two mismatches on the same file, the model must read it again before editing or overwriting it. If it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. The terminal shows which files it opened.
 - `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.
