@@ -144,6 +144,23 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("[patch truncated]", result)
         self.assertLess(len(result), 25000)
 
+    def test_respects_global_ignore_file_and_workspace_line_endings(self):
+        settings = self.repo.parent / "gitconfig"
+        ignores = self.repo.parent / "global-ignore"
+        ignores.write_text("private.env\n")
+        settings.write_text(f"[core]\nexcludesFile = {ignores}\nautocrlf = true\n")
+        (self.work / "private.env").write_text("private content")
+        source = self.work / "main.txt"
+        source.write_bytes(b"line\r\n")
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(settings)}):
+            self.git("add", "project/main.txt")
+            self.git("commit", "-qm", "base")
+            self.assertEqual(app.workspace_diff(self.root), "")
+            source.write_bytes(b"edit\r\n")
+            changes = app.workspace_diff(self.root)
+            self.assertIn("+edit", changes)
+            self.assertNotIn("private", changes)
+
     def test_instructions_refresh_and_stay_in_launch_directory(self):
         instructions = self.work / "AGENTS.md"
         (self.repo / "AGENTS.md").write_text("outside guidance")
@@ -235,6 +252,36 @@ class McpTests(unittest.TestCase):
                 app.McpServer(shell, ["/usr/bin/python3", "-c", "import time; time.sleep(5)"])
             with self.assertRaisesRegex(app.LauncherError, "response ID"):
                 app.McpServer(shell, ["/usr/bin/python3", "-c", """print('{"jsonrpc":"2.0","id":8,"result":{}}')"""])
+
+    def test_paginated_catalog_ping_and_structured_result(self):
+        source = '''
+import json, sys
+def send(**msg):
+    print(json.dumps({"jsonrpc": "2.0", **msg}), flush=True)
+def recv():
+    return json.loads(sys.stdin.readline())
+msg = recv()
+send(id=msg["id"], result={"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}})
+assert recv()["method"] == "notifications/initialized"
+for i, name in enumerate(["first", "second"]):
+    msg = recv()
+    assert msg["method"] == "tools/list"
+    assert msg["params"] == ({} if i == 0 else {"cursor": "next"})
+    page = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+    if i == 0:
+        page["nextCursor"] = "next"
+        send(id="ping", method="ping")
+        assert recv()["result"] == {}
+    send(id=msg["id"], result=page)
+msg = recv()
+assert msg["params"] == {"name": "second", "arguments": {}}
+send(id=msg["id"], result={"content": [], "structuredContent": {"answer": 42}})
+'''
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                contextlib.closing(app.ShellSession(self.root)) as shell, \
+                contextlib.closing(app.McpServer(shell, ["/usr/bin/python3", "-c", source])) as server:
+            self.assertEqual(list(server.tools), ["first", "second"])
+            self.assertEqual(json.loads(server.action({"action": "mcp", "name": "second"})["text"]), {"answer": 42})
 
     def test_real_sandbox_server(self):
         try:

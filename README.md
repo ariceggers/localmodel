@@ -156,7 +156,7 @@ Use the python_symbols tool on examples/python_symbols.py and report its functio
 /mcp off
 ```
 
-The server runs inside the same Bubblewrap profile as a shell job. It can edit the project and gets private temporary storage and an isolated network. Install its dependencies before connecting. The harness supports one tools server per session over stdio, discovers its tool schemas, and sends text or structured results to the selected model. Closing the launcher, switching sessions, or disabling the shell disconnects it. Start it again when you resume. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+The server runs inside the same Bubblewrap profile as a shell job. It can edit the project and gets private temporary storage and an isolated network. Install its dependencies before connecting. Each session supports one MCP tool server over stdio, discovers its tool schemas, and sends text or structured results to the selected model. Closing the launcher, switching sessions, or disabling the shell disconnects it. Start it again when you resume. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ## Inspect and edit the system prompt
 
@@ -231,7 +231,7 @@ Commands return combined stdout and stderr, a job ID, and an exit code on comple
 python3 -m unittest discover -s tests -v
 ```
 
-The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI exercises the compatible HTTP API with scripted replies and runs real Bubblewrap isolation. Pull requests and releases also start a fresh managed Ollama installation and check model discovery through both APIs. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
+The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI exercises the compatible HTTP API with scripted replies and runs real Bubblewrap isolation. Pull requests and releases start a fresh managed Ollama installation and check model discovery through both APIs. On pull requests, Qwen2.5-Coder 1.5B also reviews a small Python change on CPU. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
 
 ## Cut a release
 
