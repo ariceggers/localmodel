@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.3.3
+
+- Add `/repair FILE REQUEST`. An unchanged target triggers one source read and retry, then an explicit unchanged outcome.
+- Use the same completion check in the comparison runner, put the repair instruction after feedback, and record target reads and net edits. A manual GitHub workflow runs the three-pair suite with real 7B weights on CPU.
+
 ## v0.3.2
 
 - Return a current source excerpt and a suggested read offset when an edit fails to match. After two mismatches on one file, require a fresh read before editing or overwriting it. Stop the request if the model repeatedly ignores the read.

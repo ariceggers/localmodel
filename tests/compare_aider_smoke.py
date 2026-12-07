@@ -113,6 +113,10 @@ def main(aider):
                 assert (bench["PUBLIC_EXAMPLE"] in prompt) == feedback
                 assert ("expected an empty string, got" in prompt and "Exit 1" in prompt) == feedback
                 if entry["condition"] != "draft":
+                    assert prompt.endswith("Fix remaining problems before submission.")
+                    assert entry["changed"] == feedback
+                    if not feedback:
+                        assert entry["outcome"] == "unchanged" and entry["recovery_read"]
                     draft = folder / f"context-budget-localmodel-{entry['pair']:02d}-draft" / "focus.py"
                     assert b"# Shared draft." in draft.read_bytes()
                     assert hashlib.sha256(draft.read_bytes()).hexdigest() == entry["initial_sha256"]
