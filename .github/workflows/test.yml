@@ -9,12 +9,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install shell runtime
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap ripgrep
       - name: Run tests including the live namespace check
         run: sudo env LOCALMODEL_REQUIRE_SANDBOX_TEST=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Check historical Aider comparison fixtures inside Bubblewrap
+        run: sudo /usr/bin/python3 benchmarks/compare_aider.py --verify
+      - name: Exercise both comparison clients against scripted local responses
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/aider-venv"
+          "$RUNNER_TEMP/aider-venv/bin/python" -m pip -q install 'aider-chat==0.86.0'
+          sudo /usr/bin/python3 tests/compare_aider_smoke.py "$RUNNER_TEMP/aider-venv/bin/aider"
       - name: Start a fresh managed Ollama installation
         if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
         env:

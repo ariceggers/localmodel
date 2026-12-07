@@ -114,6 +114,24 @@ The report records pass rate, time per attempt, tool calls, failed command outpu
 
 On multi-GPU hosts, Ollama chooses model placement. The report lists the NVIDIA devices visible to `nvidia-smi` and separately records the model's aggregate `size_vram` in bytes from Ollama. A listed card may be idle. The benchmark also works when the NVIDIA inventory is unavailable. [Ollama multi-GPU scheduling](https://docs.ollama.com/faq#how-does-ollama-load-models-on-multiple-gpus)
 
+### Compare localmodel and Aider on one GPU
+
+From a **full Git clone** of this repository, run the following in your Linux terminal. The comparison uses the same Ollama model for both clients. On Ubuntu, install Git, Python venv, and Bubblewrap first.
+
+```bash
+sudo apt-get install -y git python3-venv bubblewrap
+python3 -m venv "$HOME/.local/share/localmodel/aider-venv"
+"$HOME/.local/share/localmodel/aider-venv/bin/python" -m pip install 'aider-chat==0.86.0'
+python3 benchmarks/compare_aider.py --verify
+python3 benchmarks/compare_aider.py --aider "$HOME/.local/share/localmodel/aider-venv/bin/aider"
+```
+
+The default model is `qwen2.5-coder:7b`. The runner starts or reuses local Ollama, downloads missing weights, checks GPU allocation, and runs ten unattended trials. Use `--model NAME:TAG` for another Ollama tag (including `hf.co/OWNER/REPO:QUANT`) or `--case search-lines` for two trials. Both clients request 8,192 context tokens, temperature zero, and up to 2,048 output tokens per response. Each gets five minutes per trial by default. Supply `--timeout SECONDS` to change it.
+
+The five cases cover search line numbering, UTF-8 context budgets, the repair grader, Git ignore rules, and malformed model replies. To fit small context windows, both clients receive the same editable definitions extracted from the historical launcher and the same issue text. The localmodel trial uses its file-tool loop. Aider uses diff edits with automatic lint, tests, and shell suggestions disabled. Neither receives the regression tests. The grader reinserts edits in the starting launcher and runs two original tests in a fresh Bubblewrap sandbox. `--verify` checks that every baseline reproduces its defect and every reference edit passes. This measures focused repairs with file locations supplied.
+
+Results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in a timestamped directory. Override it with `--output NEW_DIRECTORY`. `report.json` records model digest, hardware, versions, commits, wall time, process status, and patch scores after each trial. Each tool has its own log, proposed patch when available, and test output. Timing includes client startup and excludes model preparation and grading. Compare both scores and logs. A single run is ten attempts on five issues. Results stay on your machine.
+
 ## Working in a project
 
 The assistant can list, search, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
