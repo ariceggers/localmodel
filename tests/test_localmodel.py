@@ -93,6 +93,52 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(code["truncated"])
         self.assertIn("a weather report", code["text"])
 
+    def test_search_returns_literal_locations_inside_the_requested_directory(self):
+        query = "café.*"
+        src = self.work / "src"
+        src.mkdir()
+        (src / "a.py").write_text("caféabc\n" + "x" * 500 + query + "\r\nCAFÉ.*\n")
+        (self.work / "other.py").write_text(query)
+        (src / ".env").write_text(query)
+        (src / "vendor").mkdir()
+        (src / "vendor/dep").write_text(query)
+        (src / "binary").write_bytes(query.encode() + b"\0")
+        (src / "invalid").write_bytes(query.encode() + b"\xff")
+        os.mkfifo(src / "pipe")
+        (src / "link").symlink_to(self.work / "other.py")
+        (src / "linked-dir").symlink_to(self.work)
+        report = self.tool("search", "src", query=query)
+        self.assertEqual(report["matches"], [{"path": "src/a.py", "line": 2, "text": "x" * 40 + query}])
+        self.assertEqual(report["files_searched"], 1)
+        self.assertIsNone(report["limit"])
+        for path in ("..", str(self.work), "src/linked-dir", "src/linked-dir/src"):
+            with self.subTest(path=path), self.assertRaises((OSError, ValueError)):
+                self.tool("search", path, query=query)
+        for invalid in (None, "", "\n", "x" * 161):
+            with self.subTest(query=invalid), self.assertRaises(ValueError):
+                self.tool("search", ".", query=invalid)
+
+    def test_search_reports_limits_and_empty_results(self):
+        (self.work / "a").write_text("X\n" * 26)
+        search = {"action": "search", "query": "X"}
+        hits = app.perform(self.root, search)
+        self.assertEqual([m["line"] for m in hits["matches"]], list(range(1, 26)))
+        self.assertEqual(hits["limit"], "match limit")
+        with patch.object(app, "SEARCH_TOTAL_BYTES", 8):
+            self.assertEqual(app.perform(self.root, search)["limit"], "byte limit")
+        with patch.object(app, "SEARCH_FILE_BYTES", 8):
+            self.assertEqual(app.perform(self.root, search)["skipped_large_files"], 1)
+        (self.work / "a").write_text("Y\n" * 25)
+        self.assertEqual(app.perform(self.root, search)["matches"], [])
+        self.assertIsNone(app.perform(self.root, {**search, "query": "Y"})["limit"])
+
+    def test_search_line_numbers_follow_text_file_newlines(self):
+        (self.work / "example").write_bytes("header\fsection\r\none\u2028two\rnext\nlast".encode())
+        for query, number in [("header\fsection", 1), ("one\u2028two", 2), ("next", 3), ("last", 4)]:
+            with self.subTest(query=query):
+                match, = self.tool("search", ".", query=query)["matches"]
+                self.assertEqual(match, {"path": "example", "line": number, "text": query})
+
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
@@ -108,7 +154,8 @@ class LaunchTests(unittest.TestCase):
         self.replies = iter(())
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parents[1])}))
+        self.stack.enter_context(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config.parents[1]),
+                                                      "XDG_STATE_HOME": str(self.work / "state")}))
         self.stack.enter_context(patch.object(app, "api", side_effect=self.api))
         self.pull = self.stack.enter_context(patch.object(app.subprocess, "run", side_effect=self.download))
         self.stack.enter_context(patch.object(app.shutil, "which", return_value="/bin/ollama"))
@@ -172,6 +219,167 @@ class LaunchTests(unittest.TestCase):
         self.assertNotIn("weather", self.messages[1][-1]["content"])
         self.assertIn("print('weather')", self.messages[-1][-1]["content"])
 
+    def test_prompt_matches_inference_and_stays_out_of_history(self):
+        for shell in (False, True):
+            for resumed in (False, True):
+                self.replies = iter([{"answer": "OK"}])
+                flags = ["--shell"] if shell else []
+                if resumed:
+                    flags.append("--resume")
+                with self.subTest(shell=shell, resumed=resumed), patch.object(app, "sandbox_prefix", return_value=[]), \
+                        patch.object(app.ShellSession, "check"), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.launch("--model", self.model, *flags, prompts=["/prompt", "Go", "/exit"])
+                    sent = self.messages[-1][0]["content"]
+                    self.assertIn("\n" + sent + "\n", out.getvalue())
+                    self.assertEqual(app.SHELL_INSTRUCTIONS in sent, shell)
+                    self.assertEqual("previous session was restored" in sent, resumed)
+                    self.assertNotIn("/prompt", str(self.messages[-1]))
+
+    def test_overview_search_trace_and_off_model_inspection(self):
+        (self.work / "main.py").write_text("print('wind')\n" * 200)
+        self.replies = iter([{"action": "search", "query": "wind"}, {"answer": "See main.py."}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--model", self.model, prompts=["/trace", "/overview", "/trace", "/exit"])
+        self.assertIn("No request trace", out.getvalue())
+        self.assertIn("matches=['main.py:1'", out.getvalue())
+        self.assertIn("truncated_files=['main.py']", out.getvalue())
+        self.assertIn("prompt tokens unavailable", out.getvalue())
+        self.assertEqual(len(self.messages), 3)  # Startup probe, search, final answer.
+        report = json.loads(self.messages[-1][-1]["content"].removeprefix("Tool result: "))
+        self.assertEqual(report["matches"][0], {"path": "main.py", "line": 1, "text": "print('wind')"})
+        with app.session("latest") as memory:
+            record = memory.last_trace
+            self.assertEqual(record["request"], "/overview")
+            self.assertEqual([e["action"] for e in record["events"]], ["overview", "search"])
+            self.assertNotIn("Ollama totals", str(memory.messages))
+        self.replies = iter([{"answer": "ok"}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--resume", prompts=["/trace", "Next task", "/trace", "/reset", "/trace", "/exit"])
+        text = out.getvalue()
+        self.assertIn("Request: '/overview'", text)
+        self.assertIn("Request: 'Next task'\nOutcome: answered\n  No tools", text)
+        self.assertTrue(text.rstrip().endswith("No request trace is available for this session."))
+        self.assertNotIn("/trace", str(self.messages[-1]))
+
+    def test_trace_totals_and_read_pagination(self):
+        (self.work / "large").write_text("x" * (app.PAGE + 1))
+        self.replies = iter([{"action": "read", "path": "large"}, {"answer": "First page."}])
+
+        def measured_api(endpoint, *args, **kwargs):
+            response = self.api(endpoint, *args, **kwargs)
+            if endpoint == "chat":
+                response.update(prompt_eval_count=12, eval_count=3, eval_duration=250_000_000)
+            return response
+
+        with patch.object(app, "api", side_effect=measured_api), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--model", self.model, prompts=["Read the file", "/trace", "/exit"])
+        text = out.getvalue()
+        self.assertIn("read path='large'", text)
+        self.assertIn(f"next_offset={app.PAGE}", text)
+        self.assertIn("prompt tokens 24, generated tokens 6, generation time 0.500s", text)
+
+    def test_failed_request_keeps_partial_trace_on_resume(self):
+        with self.assertRaisesRegex(app.LauncherError, "disconnected"), \
+                patch("builtins.input", return_value="Inspect the directory"), \
+                patch.object(app, "chat", side_effect=['{"action":"list","path":"."}', app.LauncherError("disconnected")]), \
+                app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            root = os.open(".", app.DIRECTORY)
+            self.addCleanup(os.close, root)
+            app.converse(self.model, root, None, memory)
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["events"], [{"action": "list", "path": "."}])
+            self.assertEqual(memory.last_trace["outcome"], "failed: disconnected")
+
+    def test_compact_then_resume_keeps_transcript_and_restores_model(self):
+        self.replies = iter([{"answer": "Checking package paths."}, {"answer": "Remember the cobalt package."}])
+        self.launch("--model", self.model, prompts=["Trace the cobalt package", "/compact", "/exit"])
+        journal, = app.session_paths(app.sessions_dir())
+        self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
+        events = [json.loads(line) for line in journal.read_text().splitlines()]
+        self.assertEqual(events[1]["content"], "Trace the cobalt package")
+        self.assertEqual(events[-1]["kind"], "compact")
+        self.config.write_text("hf.co/another/model")
+        self.replies = iter([{"answer": "Continuing."}])
+        self.launch("--resume", journal.stem, prompts=["What's next?", "/exit"])
+        messages = self.messages[-1]
+        self.assertIn("Remember the cobalt package.", str(messages))
+        self.assertIn("previous session was restored", messages[0]["content"].lower())
+        self.assertIn("no shell tool", messages[0]["content"])
+        self.assertEqual(messages[-1]["content"], "What's next?")
+        self.assertEqual(app.session_paths(app.sessions_dir()), [journal])
+        self.assertEqual(self.config.read_text(), "hf.co/another/model")
+
+    def test_resume_repairs_torn_tail_without_replaying_pending_action(self):
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            memory.add("user", "Create marker")
+            memory.add("assistant", '{"action":"write","path":"marker","text":"old action"}')
+            with self.assertRaisesRegex(app.LauncherError, "already open"), app.session("latest"):
+                pass
+        journal, = app.session_paths(app.sessions_dir())
+        with journal.open("ab") as file:
+            file.write(b'{"kind":')
+        self.replies = iter([{"answer": "Awaiting next task."}])
+        self.launch("--resume", prompts=["Where were we?", "/reset", "/exit"])
+        self.assertFalse((self.work / "marker").exists())
+        self.assertIn("old action", str(self.messages[-1]))
+        with app.session("latest") as memory:
+            self.assertEqual(memory.messages, [])
+            self.assertEqual(memory.summary, "")
+        elsewhere = self.work / "other"
+        elsewhere.mkdir()
+        os.chdir(elsewhere)
+        with self.assertRaisesRegex(app.LauncherError, "No saved sessions"):
+            self.launch("--resume")
+        self.assertFalse(app.session_paths(app.sessions_dir()))
+
+    def test_session_listing_is_offline(self):
+        with patch.object(app.shutil, "which", return_value=None):
+            self.launch("--sessions")
+        self.assertFalse(self.messages)
+
+    def test_long_tool_loop_keeps_active_request_and_bounds_prompt_size(self):
+        memory = app.Conversation()
+        prompt = "Keep the public API stable while finding the failing test."
+        memory.add("user", prompt)
+        for i in range(12):
+            memory.add("assistant", json.dumps({"action": "read", "path": f"src/{i}.py"}))
+            memory.add("user", "Tool result: " + "example " * 850)
+        memory.add("user", "Tool result: " + "long" * 5000)
+        memory.add("assistant", '{"action":"list","path":"."}')
+        trace = []
+        with patch.object(app, "chat", return_value='{"answer":"Earlier files were inspected."}') as summarizer:
+            messages = memory.context(self.model, {"role": "system", "content": app.SYSTEM},
+                                      active_prompt=prompt, trace=trace)
+        self.assertGreater(summarizer.call_count, 0)
+        self.assertTrue(any(e.get("excerpted_messages") for e in trace))
+        self.assertTrue(any(e.get("older_messages") for e in trace))
+        self.assertIn(prompt, str(messages))
+        self.assertIn("Earlier files were inspected.", str(messages))
+        self.assertEqual(messages[-1], memory.messages[-1])
+        self.assertLess(sum(len(m["content"].encode()) + 32 for m in messages), app.PROMPT_BYTES)
+        with patch.object(app, "chat") as summarizer:
+            memory.context(self.model, {"role": "system", "content": app.SYSTEM}, active_prompt=prompt)
+        summarizer.assert_not_called()
+
+    def test_long_custom_system_prompt_preserves_the_context_budget(self):
+        memory = app.Conversation()
+        prompt = "é" * 3000
+        memory.add("user", prompt)
+        for limit in (0, 1, 31, 32, 33, 34, 35, 36, 128):
+            with self.subTest(limit=limit):
+                self.assertLessEqual(len(app.excerpt(prompt, limit).encode()), limit)
+        room = app.PROMPT_BYTES - app.SUMMARY_BYTES - 160 - 1400
+        system = {"role": "system", "content": "s" * (room - 64)}
+        messages = memory.context(self.model, system, active_prompt=prompt)
+        self.assertEqual(messages[0], system)
+        self.assertLessEqual(sum(len(m["content"].encode()) + 32 for m in messages), app.PROMPT_BYTES)
+        self.assertEqual(memory.messages[-1]["content"], prompt)
+        system["content"] = "s" * app.PROMPT_BYTES
+        with self.assertRaisesRegex(app.LauncherError, "system prompt"):
+            memory.context(self.model, system, active_prompt=prompt)
+
     def test_shell_observes_failure_then_edit_then_passing_test(self):
         # Exercise real Bash in this temporary test project. Namespace setup is tested separately.
         entry = self.work / "main.py"
@@ -185,6 +393,11 @@ class LaunchTests(unittest.TestCase):
         self.assertIn('"exit_code": 1', self.messages[2][-1]["content"])
         self.assertIn('"exit_code": 0', self.messages[-1][-1]["content"])
         self.assertIn("Exit(0)", entry.read_text())
+        with app.session("latest") as memory:
+            failed, edit, passed = memory.last_trace["events"]
+            self.assertEqual((failed["command"], failed["exit_code"]), ("python3 main.py", 1))
+            self.assertEqual((edit["action"], edit["path"]), ("edit", "main.py"))
+            self.assertEqual(passed["exit_code"], 0)
 
     def test_shell_requires_opt_in_and_overview_is_read_only(self):
         for flags, prompt in [([], "Run a command"), (["--shell"], "/overview")]:
@@ -289,6 +502,121 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(result.get("exit_code"), 0, result)
         self.assertEqual((self.project / "result.txt").read_text(), "isolated")
         self.assertEqual(parent_file.read_text(), "host")
+
+
+class BenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        if os.environ.get("LOCALMODEL_REQUIRE_SANDBOX_TEST") != "1":
+            # Scripted model replies below only execute these test fixtures. CI uses real Bubblewrap.
+            self.stack.enter_context(patch.object(app, "sandbox_prefix", return_value=[]))
+            self.stack.enter_context(patch.object(app.ShellSession, "check"))
+
+    def test_compare_models_through_cli(self):
+        def backend(endpoint, payload):
+            self.assertEqual(endpoint, "chat")
+            messages = payload["messages"]
+            prompt = messages[1]["content"]
+            step = (len(messages) - 2) // 2
+            if prompt.startswith("Run the unit tests"):
+                sequence = [
+                    {"action": "shell", "command": "python3 -m unittest -q"},
+                    {"action": "edit", "path": "packing.py", "old": "units // capacity",
+                     "new": "(units + capacity - 1) // capacity"},
+                    {"action": "shell", "command": "python3 -m unittest -q"},
+                    {"answer": "The tests passed."},
+                ]
+                reply = sequence[step]
+            elif payload["model"].endswith("second"):
+                reply = {"answer": "I would need more context."}
+            elif step == 0:
+                reply = {"action": "overview"}
+            else:
+                evidence = json.loads(messages[-1]["content"].partition("Tool result: ")[2])
+                files = {f["path"]: f["text"] for f in evidence["excerpts"]}
+                if "console.py" in files:
+                    module = next(path for path in files if path.startswith("reports_"))
+                    label = files[module].split("return ")[1].strip().strip("'")
+                    reply = {"answer": f"console.py -> {module} -> route_label -> {label}"}
+                else:
+                    active = next(path for path in files if path.startswith("profiles/active_"))
+                    value = json.loads(files[active])["batch_size"]
+                    reply = {"answer": f"{active} -> batch_size -> {value}"}
+            return {"done": True, "message": {"content": json.dumps(reply)}, "eval_count": 5}
+
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "report.json"
+            config = Path(temp) / "localmodel/model"
+            config.parent.mkdir()
+            config.write_text("hf.co/test/original")
+            real_which = app.shutil.which
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": temp}), \
+                    patch.object(app.shutil, "which", side_effect=lambda name, **kw: "/bin/ollama" if name == "ollama" else real_which(name, **kw)), \
+                    patch.object(app, "prepare", return_value={"size_vram": 4096, "digest": "mock"}), \
+                    patch.object(app, "api", side_effect=backend), \
+                    patch.object(app, "nvidia_inventory", return_value={"status": "unavailable", "devices": []}), \
+                    patch("sys.argv", ["localmodel", "bench", "-m", "test/first", "-m", "test/second",
+                                       "--runs", "1", "--output", str(dest)]):
+                app.main()
+            report = json.loads(dest.read_text())
+            self.assertEqual(config.read_text(), "hf.co/test/original")
+        first, second = report["models"]
+        self.assertEqual([first["status"], second["status"]], ["complete", "complete"])
+        self.assertEqual(first["summary"]["pass_rate"], 1)
+        self.assertEqual(second["summary"]["passed"], 1)
+        self.assertEqual(second["summary"]["graded"], 3)
+        trace, diagnosis, repair = first["trials"]
+        self.assertEqual([trace["tool_calls"], diagnosis["tool_calls"], repair["tool_calls"]], [1, 1, 3])
+        self.assertEqual([e.get("exit_code") for e in repair["trace"]], [1, None, 0])
+        self.assertIn("AssertionError", repair["trace"][0]["output_tail"])
+        self.assertEqual(repair["usage"]["eval_count"], 20)
+        self.assertGreaterEqual(repair["seconds"], 0)
+
+    def test_changing_visible_test_or_hardcoding_its_answer_fails(self):
+        for path, replacement, reason in (
+            ("test_packing.py", "pass", "Changed fixture"),
+            ("packing.py", "def boxes_needed(units, capacity): return 3", "held-out packing"),
+        ):
+            with self.subTest(path=path), patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "write", "path": path, "text": replacement}),
+                '{"answer":"Fixed."}',
+            ]):
+                trial = app.bench_trial("model", "repair-test", 1)
+                self.assertFalse(trial["passed"])
+                self.assertIn(reason, trial["reason"])
+
+    def test_passing_held_out_cases_still_requires_the_visible_test_to_pass(self):
+        source = ("def boxes_needed(units, capacity):\n"
+                  "    if capacity == 3:\n        return units // capacity\n"
+                  "    return (units + capacity - 1) // capacity\n")
+        with patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "write", "path": "packing.py", "text": source}), '{"answer":"Done."}']):
+            trial = app.bench_trial("model", "repair-test", 1)
+        self.assertFalse(trial["passed"])
+        self.assertIn("Visible unit test", trial["reason"])
+
+    def test_failed_model_setup_keeps_results_and_continues(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", side_effect=[
+                app.LauncherError("out of VRAM"), {"size_vram": 4096}]), \
+                patch.object(app, "chat", return_value='{"answer":"unknown"}'), \
+                contextlib.redirect_stderr(io.StringIO()):
+            report = Path(temp) / "report.json"
+            with self.assertRaisesRegex(app.LauncherError, "incomplete"):
+                app.benchmark(["one", "two"], 1, report)
+            first, second = json.loads(report.read_text())["models"]
+        self.assertEqual((first["status"], first["summary"]["graded"]), ("error", 0))
+        self.assertEqual((second["status"], second["summary"]["graded"]), ("complete", 3))
+
+    def test_inventory_reports_all_cards_and_handles_missing_driver(self):
+        output = '0, RTX 3080 Ti, 12288, 555.33\n1, RTX 4090, 24576, 555.33\n'
+        with patch.object(app.subprocess, "run", return_value=app.subprocess.CompletedProcess([], 0, output)):
+            cards = app.nvidia_inventory()["devices"]
+        self.assertEqual([c["index"] for c in cards], [0, 1])
+        self.assertEqual(cards[1]["memory_mib"], 24576)
+        with patch.object(app.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(app.nvidia_inventory(), {"status": "unavailable", "devices": []})
 
 
 if __name__ == "__main__":

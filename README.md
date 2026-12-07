@@ -35,18 +35,94 @@ localmodel -m bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M
 | `-m`, `--model OWNER/REPO[:QUANT]` | Select an Ollama-compatible Hugging Face GGUF repo. A model page URL also works. A successful check saves the selection. |
 | `--test-only` | Run the startup checks and exit. Combine with `--shell` to check shell isolation as well. |
 | `--shell` | Enable isolated Bash jobs in addition to the file tools. |
+| `--resume [ID]` | Reopen the latest session for the current directory, or select a session by ID. |
+| `--sessions` | List saved sessions in the current directory, newest first. Works offline. |
 | `-h`, `--help` | Print usage. |
 
 The first run defaults to Llama 3.1 8B Instruct, Q4_K_M. The launcher connects to `127.0.0.1:11434` and starts Ollama there if needed. Cached models can run offline. Choose a quantization listed on the model's **Files and versions** tab. [Hugging Face GGUF support](https://huggingface.co/docs/hub/ollama)
 
 A passing check means the model returned the expected JSON reply and Ollama reported a positive VRAM allocation for that model. Partial GPU offload passes. Use `ollama list` to see cached models and `ollama ps` to see which model is loaded and its CPU/GPU split.
 
+## Benchmark models
+
+`localmodel bench` runs three tasks in disposable projects with isolated Bash. It requires the same Bubblewrap setup as `--shell`. By default it uses the saved model and runs each task three times. Repeat `-m` to compare models and use `--output` to save a JSON report. Benchmark selections do not change your chat default.
+
+```bash
+localmodel bench --runs 1 --output bench.json
+localmodel bench -m bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M \
+  -m bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M --output comparison.json
+```
+
+The first two tasks trace a CLI call and diagnose an invalid configuration. Their graders check a requested final line against the fixture and verify the original files. To pass the repair task, the submitted implementation must pass the original unit test and the held-out cases in separate clean sandboxes. Reports with `grader_version: 2` apply both checks. Each model gets the same fixture for a given repetition, a fresh conversation per task, an 8,192-token context, and temperature zero.
+
+The report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when Ollama supplies them. Timing excludes model preparation and grading. Results are checkpointed after each trial. A model setup or service error marks the comparison incomplete and exits nonzero. A completed benchmark can have failing tasks.
+
+On multi-GPU hosts, Ollama chooses model placement. The report lists the NVIDIA devices visible to `nvidia-smi` and separately records the model's aggregate `size_vram` in bytes from Ollama. A listed card may be idle. The benchmark also works when the NVIDIA inventory is unavailable. [Ollama multi-GPU scheduling](https://docs.ollama.com/faq#how-does-ollama-load-models-on-multiple-gpus)
+
 ## Working in a project
 
-The assistant can list, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
+The assistant can list, search, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. The terminal shows which files it opened.
-- `/reset` clears chat history. `/exit` ends the session.
+- `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.
+- `/trace` shows what happened during the last model request. It lists tool calls in order, file reads, search hits, shell exit codes, and any compaction or shortened messages. Token counts and generation time sum the values Ollama reports across the request, including summarization. The launcher saves the trace when the request ends. Use `/trace` after `--resume` to see it again. Both inspection commands run locally and stay out of the model's conversation.
+- `/compact` summarizes earlier messages and keeps recent messages in context. Compaction also runs automatically during long tasks.
+- `/reset` clears the active context. The local transcript retains earlier turns. `/exit` ends the session.
+
+To try search in a checkout of this repo, enter these two lines at `you>`.
+
+```text
+Search for the literal "def run_turn(" and tell me which file and line define it.
+/trace
+```
+
+The model can search without `--shell`. It supplies a case-sensitive literal and an optional directory, which defaults to the project root. Each match includes a workspace-relative path, a 1-based line number, and a text excerpt. Search skips hidden entries, common dependency and build directories, binary files, and files over 1 MiB. Each call returns up to 25 matching lines and reports when it reaches a scan or result limit. A narrower query or directory can help.
+
+## Inspect and edit the system prompt
+
+For an ordinary chat turn, the launcher sends your input as a user message. Its instructions go in a separate system message before the conversation history. When the model calls a tool, the launcher sends the result back in a follow-up message. The chat instructions live in two strings in the [launcher source](./localmodel).
+
+- `SYSTEM` tells the model how to inspect files, request tools with JSON, and return a final answer.
+- `SHELL_INSTRUCTIONS` adds the Bash, poll, and stop actions when you launch with `--shell`. In file-only mode the launcher adds the sentence `You have no shell tool.`
+
+At `you>`, enter `/prompt` to see the exact system message for this session. To inspect both source strings from your terminal, run this command.
+
+```bash
+sed -n -e '/^SYSTEM = """/,/"""$/p' -e '/^SHELL_INSTRUCTIONS = """/,/"""$/p' "$(command -v localmodel)"
+```
+
+To edit the installed prompt, open Nano directly at the base instructions.
+
+```bash
+nano '+/SYSTEM = """' "$(command -v localmodel)"
+```
+
+Edit the prose inside the triple quotes. The shell instructions are directly below. Keep the JSON action names, fields, and `{"answer":"..."}` format so the launcher can process replies. Save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**. Restart `localmodel` in your project to load the edit. The launcher enforces workspace access and the `--shell` flag in Python.
+
+Reinstalling overwrites the installed copy. To keep an edit in your checkout, run these commands from the cloned repository.
+
+```bash
+nano '+/SYSTEM = """' ./localmodel
+install -Dm755 localmodel "$HOME/.local/bin/localmodel"
+```
+
+Other model inputs depend on the command. `/overview` sends a generated user request with file excerpts. Compaction uses a separate summarization prompt in `Conversation.context`. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
+
+## Resume a session
+
+Run these commands in the same project directory. Bare `localmodel` starts a new session.
+
+```bash
+localmodel --sessions
+localmodel --resume
+localmodel --resume --shell
+```
+
+Resume loads the saved model by default. Pass `-m OWNER/REPO:QUANT` to switch models while keeping the conversation. The launcher waits for a new request. Shell jobs end with the old process, and recorded commands are never replayed.
+
+Each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private JSONL file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. Files are grouped by the project's absolute path. They contain plaintext project excerpts and command output. One terminal can write a given session at a time.
+
+Compaction estimates prompt size from UTF-8 bytes and reserves space for a reply. The model receives working notes, recent messages, and the active request when needed. Long individual messages can be excerpted for inference. Their full recorded text stays on disk. Summaries are model-generated and can miss details.
 
 ## Bash jobs
 
@@ -74,4 +150,4 @@ Commands return combined stdout and stderr, a job ID, and an exit code on comple
 python3 -m unittest discover -s tests -v
 ```
 
-The tests exercise file tools, model selection, shell dispatch, and job control. The live isolation test runs when Bubblewrap and Linux namespaces are available. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` to require it to pass.
+The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI uses scripted model replies and requires real Bubblewrap isolation. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
