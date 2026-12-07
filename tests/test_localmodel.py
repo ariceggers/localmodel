@@ -17,6 +17,79 @@ app = importlib.util.module_from_spec(spec)
 loader.exec_module(app)
 
 
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        home = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.target = home / ".local/bin/localmodel"
+        self.backup = self.target.with_suffix(".bak")
+        self.stack.enter_context(patch.object(Path, "home", return_value=home))
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.stack.enter_context(patch.object(app, "prepare", side_effect=AssertionError("unexpected model startup")))
+
+    def release(self, tag, script, *, received=None):
+        asset = {"name": "localmodel", "state": "uploaded", "size": len(script),
+                 "digest": "sha256:" + app.hashlib.sha256(script).hexdigest()}
+        info = {"tag_name": tag, "draft": False, "prerelease": False, "assets": [asset]}
+        return [io.BytesIO(json.dumps(info).encode()), io.BytesIO(script if received is None else received)]
+
+    def update(self, args, responses):
+        with patch("sys.argv", ["localmodel", "update", *args]), \
+                patch.object(app, "urlopen", side_effect=responses) as fetch:
+            app.main()
+        return [call.args[0] for call in fetch.call_args_list]
+
+    def test_latest_install_upgrade_and_reinstall_from_cli(self):
+        first = b"#!/usr/bin/env python3\nVERSION='1.0.0'\n"
+        newer = first.replace(b"1.0.0", b"1.1.0")
+        requests = self.update([], self.release("v1.0.0", first))
+        self.assertTrue(requests[0].endswith("/releases/latest"))
+        self.assertTrue(requests[1].endswith("/releases/download/v1.0.0/localmodel"))
+        self.assertEqual(self.target.read_bytes(), first)
+        self.assertTrue(os.access(self.target, os.X_OK))
+        self.assertFalse(self.backup.exists())
+        custom = first + b"# My custom prompt\n"
+        self.target.write_bytes(custom)
+        self.update([], self.release("v1.1.0", newer))
+        self.assertEqual(self.target.read_bytes(), newer)
+        self.assertEqual(self.backup.read_bytes(), custom)
+        inode = self.target.stat().st_ino
+        self.update([], self.release("v1.1.0", newer))
+        self.assertEqual(self.target.stat().st_ino, inode)
+        self.assertEqual(self.backup.read_bytes(), custom)
+        requests = self.update(["v1.0.0"], self.release("v1.0.0", first))
+        self.assertTrue(requests[0].endswith("/releases/tags/v1.0.0"))
+        self.assertEqual(self.target.read_bytes(), first)
+        self.assertEqual(self.backup.read_bytes(), newer)
+
+    def test_failed_updates_leave_the_installed_launcher_and_backup_intact(self):
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b"installed")
+        self.backup.write_bytes(b"previous")
+        cases = [
+            (["../main"], [], "release version"),
+            (["1.0.0"], self.release("v1.0.1", b"pass"), "requested stable release"),
+            ([], self.release("v1.0.0", b"pass", received=b"fail"), "SHA-256"),
+            ([], self.release("v1.0.0", b"pass", received=b"pa"), "size"),
+            ([], self.release("v1.0.0", b"def invalid("), "Python"),
+            ([], [app.HTTPError("url", 404, "Missing", {}, None)], "HTTP 404"),
+        ]
+        for args, replies, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(app.LauncherError, error):
+                self.update(args, replies)
+            self.assertEqual(self.target.read_bytes(), b"installed")
+            self.assertEqual(self.backup.read_bytes(), b"previous")
+
+    def test_version_runs_offline(self):
+        with patch("sys.argv", ["localmodel", "--version"]), patch.object(app, "urlopen") as fetch, \
+                contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as exit_code:
+            app.main()
+        self.assertEqual(exit_code.exception.code, 0)
+        self.assertEqual(output.getvalue().strip(), "localmodel " + app.VERSION)
+        fetch.assert_not_called()
+
+
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
