@@ -296,17 +296,17 @@ def compare_case(issue, tool, model, aider, output, timeout, pairs, report):
                     revision=review + (feedback if condition == "feedback" else ""))
 
 
-def paired_summary(entries, pairs):
+def paired_summary(entries, pair_numbers, score="passed"):
     completed = {(e["pair"], e["condition"]): e for e in entries if e["agent_status"] == "completed"}
     counts = {"both": 0, "control_only": 0, "feedback_only": 0, "neither": 0, "incomplete": 0}
     outcome = {(True, True): "both", (True, False): "control_only",
                (False, True): "feedback_only", (False, False): "neither"}
-    for pair in range(1, pairs + 1):
+    for pair in pair_numbers:
         control, feedback = (completed.get((pair, condition)) for condition in ("control", "feedback"))
         if control is None or feedback is None:
             counts["incomplete"] += 1
         else:
-            counts[outcome[control["passed"], feedback["passed"]]] += 1
+            counts[outcome[control[score] is True, feedback[score] is True]] += 1
     return counts
 
 
@@ -373,13 +373,25 @@ def main():
         for tool in (reversed(clients) if index % 2 else clients):
             compare_case(issue, tool, model, aider, output, args.timeout, args.feedback_pairs, report)
     if args.feedback_pairs:
-        counts = report["pair_outcomes"] = paired_summary(report["trials"], args.feedback_pairs)
+        entries = report["trials"]
+        counts = report["pair_outcomes"] = paired_summary(entries, range(1, args.feedback_pairs + 1))
+        failing = [e["pair"] for e in entries if e["condition"] == "draft"
+                   and e["agent_status"] == "completed" and e["public_passed"] is False]
+        recovery = report["failed_example_drafts"] = {
+            "pairs": failing, "public": paired_summary(entries, failing, "public_passed"),
+            "private": paired_summary(entries, failing)}
         app.save_text(report_file, json.dumps(report, indent=2) + "\n")
         complete = args.feedback_pairs - counts["incomplete"]
         if complete:
             for condition in ("control", "feedback"):
                 print(f"{condition}: {counts['both'] + counts[condition + '_only']}/{complete} private repairs passed")
         print("Paired outcomes: " + ", ".join(f"{name}={count}" for name, count in counts.items()))
+        print(f"Drafts that failed the public example: {len(failing)}")
+        recovered = len(failing) - recovery["public"]["incomplete"]
+        if recovered:
+            for condition in ("control", "feedback"):
+                scores = [group["both"] + group[condition + "_only"] for group in (recovery["public"], recovery["private"])]
+                print(f"  {condition}: {scores[0]}/{recovered} passed the example, {scores[1]}/{recovered} passed private grading")
         if counts["incomplete"]:
             raise RuntimeError(f"Incomplete pairs: {counts['incomplete']}. See {report_file}.")
         return

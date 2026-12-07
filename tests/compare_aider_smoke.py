@@ -1,8 +1,8 @@
 """Integration check for the actual two clients. No model weights or GPU results are involved."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import json
 import hashlib
+import json
 from pathlib import Path
 import runpy
 import subprocess
@@ -103,6 +103,9 @@ def main(aider):
             assert [t["condition"] for t in trials] == ["draft", "control", "feedback", "draft", "feedback", "control"]
             assert [t["public_passed"] for t in trials] == [False, False, True, False, True, False]
             assert report["pair_outcomes"] == {"both": 0, "control_only": 0, "feedback_only": 1, "neither": 1, "incomplete": 0}
+            recovery = report["failed_example_drafts"]
+            assert recovery["pairs"] == [1, 2] and recovery["public"]["feedback_only"] == 2
+            assert recovery["private"] == report["pair_outcomes"]
             assert len(revision_prompts) == len(trials)
             for entry, prompt in zip(trials, revision_prompts):
                 assert all(test.split(".")[-1] not in prompt for test in budget.tests)
