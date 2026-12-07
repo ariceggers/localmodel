@@ -220,6 +220,63 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_failed_edits_show_source_and_recover_after_reading_that_file(self):
+        source = self.work / "calc.py"
+        prefix = "# é\r\n" * 900
+        actual = "def amount():\r\n    return 1\r\n"
+        source.write_bytes((prefix + actual).encode())
+        wrong = {"action": "edit", "path": "calc.py", "old": "def amount():\n    return 0", "new": "ignored"}
+        write = {"action": "write", "path": "./calc.py", "text": "incorrect overwrite"}
+        correct = {"action": "edit", "path": "calc.py", "old": actual, "new": actual.replace("1", "2")}
+        steps = [wrong, wrong, {"action": "write", "path": "other", "text": "ok"},
+                 {"action": "read", "path": "other"}, {"action": "read", "path": "calc.py", "offset": 100000},
+                 write]
+        replies = iter(steps)
+        memory = app.Conversation()
+        trace = []
+
+        def chat(model, messages, **kwargs):
+            step = next(replies, None)
+            if step is not None:
+                return json.dumps(step)
+            result = json.loads(messages[-1]["content"].removeprefix("Tool result: "))
+            if result.get("read_required"):
+                self.assertEqual(source.read_bytes(), (prefix + actual).encode())
+                return json.dumps(result["suggested_read"])
+            if "text" in result:
+                self.assertIn(actual, result["text"])
+                return json.dumps(correct)
+            self.assertTrue(result["ok"])
+            return '{"answer":"done"}'
+
+        with patch.object(app, "chat", side_effect=chat), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(app.run_turn("demo", self.root, None, memory, "Fix calc.py", trace=trace), "done")
+        first, second = [json.loads(m["content"].removeprefix("Tool result: ")) for m in memory.messages
+                         if m["content"].startswith("Tool result: ")][:2]
+        self.assertIn(actual, first["source_excerpt"])
+        self.assertLessEqual(len(first["source_excerpt"]), 480)
+        self.assertGreater(first["source_offset"], app.PAGE)
+        self.assertFalse(first["read_required"])
+        self.assertTrue(second["read_required"])
+        self.assertTrue(trace[5]["read_required"])
+        self.assertEqual(source.read_bytes(), (prefix + correct["new"]).encode())
+        self.assertEqual((self.work / "other").read_text(), "ok")
+
+    def test_stale_edit_loop_stops_before_turn_limit_and_saves_the_reason(self):
+        source = self.work / "focus.py"
+        source.write_text("aaa")
+        reply = json.dumps({"action": "edit", "path": "focus.py", "old": "aa", "new": "replacement"})
+        memory = app.Conversation()
+        with patch.object(app, "chat", return_value=reply) as chat, contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(app.LauncherError, "without reading"):
+            app.workspace_request("demo", self.root, None, memory, "Fix focus.py")
+        self.assertEqual(chat.call_count, 4)
+        self.assertEqual(source.read_text(), "aaa")
+        events = memory.last_trace["events"]
+        self.assertIn("more than once", events[0]["error"])
+        self.assertEqual(events[1]["suggested_read"], {"action": "read", "path": "focus.py", "offset": 0})
+        self.assertIn("without reading", memory.last_trace["outcome"])
+
     def test_duplicate_read_finishes_review_with_the_collected_evidence(self):
         (self.work / "metrics.py").write_text("return 1 / 0\n")
         read = '{"action":"read","path":"metrics.py"}'

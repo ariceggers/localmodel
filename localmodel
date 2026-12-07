@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 OLLAMA_RELEASE = "v0.40.18"
 # Digests published with the official Ollama Linux release assets.
 OLLAMA_ARCHIVES = {
@@ -638,6 +638,22 @@ def search_directory(directory, path, query):
     return report
 
 
+class EditMismatch(ValueError):
+    def __init__(self, contents, old, position):
+        ambiguous = position >= 0
+        if not ambiguous:
+            # Find a line from the attempted edit even if adjacent lines or indentation differ.
+            anchors = [line.strip() for line in old[:2048].splitlines()[:12] if line.strip()]
+            for anchor in sorted(anchors, key=len, reverse=True):
+                position = contents.find(anchor)
+                if position >= 0:
+                    break
+        self.offset = max(0, position - 120)
+        self.preview = contents[self.offset:self.offset + 480]
+        reason = "occurs more than once" if ambiguous else "was not found"
+        super().__init__(f"The old text {reason}. Copy a unique block from the current file, including whitespace.")
+
+
 def perform(root, call):
     action = call["action"]
     if action == "overview":
@@ -677,8 +693,9 @@ def perform(root, call):
                 raise ValueError("Provide nonempty old text and a replacement string.")
             with open_text(fd, name) as file:
                 contents = file.read()
-            if contents.count(old) != 1:
-                raise ValueError("The old text must match exactly once.")
+            position = contents.find(old)
+            if position < 0 or contents.find(old, position + 1) >= 0:
+                raise EditMismatch(contents, old, position)
             write_text(fd, name, contents.replace(old, new, 1))
         elif action == "mkdir":
             os.mkdir(name, dir_fd=fd)
@@ -696,6 +713,36 @@ def perform(root, call):
         else:
             raise ValueError("Unknown action.")
     return {"ok": True}
+
+
+def file_tool(root, call, failed_edits):
+    """Help the model recover from stale edits to a particular file during this turn."""
+    action = call["action"]
+    path = call.get("path")
+    if not isinstance(path, str) or action not in ("read", "edit", "write", "move", "delete"):
+        return perform(root, call)
+    key = str(Path(path))
+    failures, offset = failed_edits.get(key, (0, 0))
+    if failures >= 2 and action in ("edit", "write"):
+        hint = f"Read {path!r} before editing it again. Use character offset {offset}."
+        if failures >= 3:
+            raise LauncherError(f"Stopped after repeated edits without reading the file. {hint}")
+        failed_edits[key] = (3, offset)
+        return {"error": hint, "read_required": True, "suggested_read": {"action": "read", "path": path, "offset": offset}}
+    try:
+        result = perform(root, call)
+    except EditMismatch as exc:
+        failed_edits[key] = (failures + 1, exc.offset)
+        required = failures >= 1
+        hint = " Read this file before editing it again." if required else ""
+        return {"error": str(exc) + hint, "read_required": required,
+                "suggested_read": {"action": "read", "path": path, "offset": exc.offset},
+                "source_offset": exc.offset, "source_excerpt": exc.preview}
+    if action != "read" or result["text"] or call.get("offset", 0) == 0:
+        failed_edits.pop(key, None)
+    if action == "move":
+        failed_edits.pop(str(Path(call["to"])), None)
+    return result
 
 
 def terminal_text(value):
@@ -1200,7 +1247,7 @@ def tool_event(call, result):
     fields = ("action", "path", "offset", "to", "query", "command", "job", "name")
     event = {k: call[k] for k in fields if isinstance(call, dict) and k in call}
     for key in ("error", "isError", "state", "exit_code", "job", "omitted_bytes", "next_offset",
-                "files_searched", "skipped_large_files", "unreadable", "limit", "scan_limited"):
+                "files_searched", "skipped_large_files", "unreadable", "limit", "scan_limited", "read_required", "suggested_read"):
         if result.get(key) is not None:
             event[key] = result[key]
     if "text" in result:
@@ -1262,6 +1309,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     system = system_message(shell, memory.resumed, root, mcp, read_only)
     invalid_replies = 0
     evidence = {}
+    failed_edits = {}
     for _ in range(TURN_LIMIT):
         messages = memory.context(model, system, usage=usage, active_prompt=prompt, trace=trace)
         content = chat(model, messages, usage=usage)
@@ -1306,7 +1354,9 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 show_job(result)
             else:
                 print(f"  [{call['action']!r}] {call.get('path', '.')!r}", flush=True)
-                result = perform(root, call)
+                result = file_tool(root, call, failed_edits)
+                if "error" in result:
+                    print(terminal_text(f"  Tool error: {result['error']}"))
                 if read_only:
                     evidence[key] = excerpt(json.dumps(result, ensure_ascii=False), 1500)
         except LauncherError as exc:

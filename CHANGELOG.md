@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.3.2
+
+- Return a current source excerpt and a suggested read offset when an edit fails to match. After two mismatches on one file, require a fresh read before editing or overwriting it. Stop the request if the model repeatedly ignores the read.
+- Rerun one benchmark client with `--tool localmodel` or `--tool aider`. Preserve the tool trace and token totals in comparison logs when localmodel stops a trial early.
+
 ## v0.3.1
 
 - License localmodel under MIT and include the full notice in the standalone launcher.
