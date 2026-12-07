@@ -1,5 +1,7 @@
 name: Real model feedback benchmark
-on: workflow_dispatch
+on:
+  push:
+    branches: [bench/run-repair-v033]
 permissions:
   contents: read
 jobs:
