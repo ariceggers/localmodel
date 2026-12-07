@@ -93,6 +93,45 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(code["truncated"])
         self.assertIn("a weather report", code["text"])
 
+    def test_search_returns_literal_locations_inside_the_requested_directory(self):
+        query = "café.*"
+        src = self.work / "src"
+        src.mkdir()
+        (src / "a.py").write_text("caféabc\n" + "x" * 500 + query + "\r\nCAFÉ.*\n")
+        (self.work / "other.py").write_text(query)
+        (src / ".env").write_text(query)
+        (src / "vendor").mkdir()
+        (src / "vendor/dep").write_text(query)
+        (src / "binary").write_bytes(query.encode() + b"\0")
+        (src / "invalid").write_bytes(query.encode() + b"\xff")
+        os.mkfifo(src / "pipe")
+        (src / "link").symlink_to(self.work / "other.py")
+        (src / "linked-dir").symlink_to(self.work)
+        report = self.tool("search", "src", query=query)
+        self.assertEqual(report["matches"], [{"path": "src/a.py", "line": 2, "text": "x" * 40 + query}])
+        self.assertEqual(report["files_searched"], 1)
+        self.assertIsNone(report["limit"])
+        for path in ("..", str(self.work), "src/linked-dir", "src/linked-dir/src"):
+            with self.subTest(path=path), self.assertRaises((OSError, ValueError)):
+                self.tool("search", path, query=query)
+        for invalid in (None, "", "\n", "x" * 161):
+            with self.subTest(query=invalid), self.assertRaises(ValueError):
+                self.tool("search", ".", query=invalid)
+
+    def test_search_reports_limits_and_empty_results(self):
+        (self.work / "a").write_text("X\n" * 26)
+        search = {"action": "search", "query": "X"}
+        hits = app.perform(self.root, search)
+        self.assertEqual([m["line"] for m in hits["matches"]], list(range(1, 26)))
+        self.assertEqual(hits["limit"], "match limit")
+        with patch.object(app, "SEARCH_TOTAL_BYTES", 8):
+            self.assertEqual(app.perform(self.root, search)["limit"], "byte limit")
+        with patch.object(app, "SEARCH_FILE_BYTES", 8):
+            self.assertEqual(app.perform(self.root, search)["skipped_large_files"], 1)
+        (self.work / "a").write_text("Y\n" * 25)
+        self.assertEqual(app.perform(self.root, search)["matches"], [])
+        self.assertIsNone(app.perform(self.root, {**search, "query": "Y"})["limit"])
+
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
@@ -173,6 +212,78 @@ class LaunchTests(unittest.TestCase):
         self.assertNotIn("weather", self.messages[1][-1]["content"])
         self.assertIn("print('weather')", self.messages[-1][-1]["content"])
 
+    def test_prompt_matches_inference_and_stays_out_of_history(self):
+        for shell in (False, True):
+            for resumed in (False, True):
+                self.replies = iter([{"answer": "OK"}])
+                flags = ["--shell"] if shell else []
+                if resumed:
+                    flags.append("--resume")
+                with self.subTest(shell=shell, resumed=resumed), patch.object(app, "sandbox_prefix", return_value=[]), \
+                        patch.object(app.ShellSession, "check"), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.launch("--model", self.model, *flags, prompts=["/prompt", "Go", "/exit"])
+                    sent = self.messages[-1][0]["content"]
+                    self.assertIn("\n" + sent + "\n", out.getvalue())
+                    self.assertEqual(app.SHELL_INSTRUCTIONS in sent, shell)
+                    self.assertEqual("previous session was restored" in sent, resumed)
+                    self.assertNotIn("/prompt", str(self.messages[-1]))
+
+    def test_overview_search_trace_and_off_model_inspection(self):
+        (self.work / "main.py").write_text("print('wind')\n" * 200)
+        self.replies = iter([{"action": "search", "query": "wind"}, {"answer": "See main.py."}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--model", self.model, prompts=["/trace", "/overview", "/trace", "/exit"])
+        self.assertIn("No request trace", out.getvalue())
+        self.assertIn("matches=['main.py:1'", out.getvalue())
+        self.assertIn("truncated_files=['main.py']", out.getvalue())
+        self.assertIn("prompt tokens unavailable", out.getvalue())
+        self.assertEqual(len(self.messages), 3)  # Startup probe, search, final answer.
+        report = json.loads(self.messages[-1][-1]["content"].removeprefix("Tool result: "))
+        self.assertEqual(report["matches"][0], {"path": "main.py", "line": 1, "text": "print('wind')"})
+        with app.session("latest") as memory:
+            record = memory.last_trace
+            self.assertEqual(record["request"], "/overview")
+            self.assertEqual([e["action"] for e in record["events"]], ["overview", "search"])
+            self.assertNotIn("Ollama totals", str(memory.messages))
+        self.replies = iter([{"answer": "ok"}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--resume", prompts=["/trace", "Next task", "/trace", "/reset", "/trace", "/exit"])
+        text = out.getvalue()
+        self.assertIn("Request: '/overview'", text)
+        self.assertIn("Request: 'Next task'\nOutcome: answered\n  No tools", text)
+        self.assertTrue(text.rstrip().endswith("No request trace is available for this session."))
+        self.assertNotIn("/trace", str(self.messages[-1]))
+
+    def test_trace_totals_and_read_pagination(self):
+        (self.work / "large").write_text("x" * (app.PAGE + 1))
+        self.replies = iter([{"action": "read", "path": "large"}, {"answer": "First page."}])
+
+        def measured_api(endpoint, *args, **kwargs):
+            response = self.api(endpoint, *args, **kwargs)
+            if endpoint == "chat":
+                response.update(prompt_eval_count=12, eval_count=3, eval_duration=250_000_000)
+            return response
+
+        with patch.object(app, "api", side_effect=measured_api), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--model", self.model, prompts=["Read the file", "/trace", "/exit"])
+        text = out.getvalue()
+        self.assertIn("read path='large'", text)
+        self.assertIn(f"next_offset={app.PAGE}", text)
+        self.assertIn("prompt tokens 24, generated tokens 6, generation time 0.500s", text)
+
+    def test_failed_request_keeps_partial_trace_on_resume(self):
+        with self.assertRaisesRegex(app.LauncherError, "disconnected"), \
+                patch("builtins.input", return_value="Inspect the directory"), \
+                patch.object(app, "chat", side_effect=['{"action":"list","path":"."}', app.LauncherError("disconnected")]), \
+                app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            root = os.open(".", app.DIRECTORY)
+            self.addCleanup(os.close, root)
+            app.converse(self.model, root, None, memory)
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["events"], [{"action": "list", "path": "."}])
+            self.assertEqual(memory.last_trace["outcome"], "failed: disconnected")
+
     def test_compact_then_resume_keeps_transcript_and_restores_model(self):
         self.replies = iter([{"answer": "Checking package paths."}, {"answer": "Remember the cobalt package."}])
         self.launch("--model", self.model, prompts=["Trace the cobalt package", "/compact", "/exit"])
@@ -228,9 +339,15 @@ class LaunchTests(unittest.TestCase):
         for i in range(12):
             memory.add("assistant", json.dumps({"action": "read", "path": f"src/{i}.py"}))
             memory.add("user", "Tool result: " + "example " * 850)
+        memory.add("user", "Tool result: " + "long" * 5000)
+        memory.add("assistant", '{"action":"list","path":"."}')
+        trace = []
         with patch.object(app, "chat", return_value='{"answer":"Earlier files were inspected."}') as summarizer:
-            messages = memory.context(self.model, {"role": "system", "content": app.SYSTEM}, active_prompt=prompt)
+            messages = memory.context(self.model, {"role": "system", "content": app.SYSTEM},
+                                      active_prompt=prompt, trace=trace)
         self.assertGreater(summarizer.call_count, 0)
+        self.assertTrue(any(e.get("excerpted_messages") for e in trace))
+        self.assertTrue(any(e.get("older_messages") for e in trace))
         self.assertIn(prompt, str(messages))
         self.assertIn("Earlier files were inspected.", str(messages))
         self.assertEqual(messages[-1], memory.messages[-1])
@@ -252,6 +369,11 @@ class LaunchTests(unittest.TestCase):
         self.assertIn('"exit_code": 1', self.messages[2][-1]["content"])
         self.assertIn('"exit_code": 0', self.messages[-1][-1]["content"])
         self.assertIn("Exit(0)", entry.read_text())
+        with app.session("latest") as memory:
+            failed, edit, passed = memory.last_trace["events"]
+            self.assertEqual((failed["command"], failed["exit_code"]), ("python3 main.py", 1))
+            self.assertEqual((edit["action"], edit["path"]), ("edit", "main.py"))
+            self.assertEqual(passed["exit_code"], 0)
 
     def test_shell_requires_opt_in_and_overview_is_read_only(self):
         for flags, prompt in [([], "Run a command"), (["--shell"], "/overview")]:

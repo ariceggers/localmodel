@@ -29,6 +29,9 @@ DEFAULT_MODEL = "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M"
 HOST = "127.0.0.1:11434"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 PAGE = 4000
+IGNORED_DIRS = {"node_modules", "vendor", "target", "build", "dist", "venv", "__pycache__"}
+SEARCH_FILE_BYTES = 1024 * 1024
+SEARCH_TOTAL_BYTES = 16 * SEARCH_FILE_BYTES
 CONTEXT = 8192
 TURN_LIMIT = 24
 TEMPERATURE = 0
@@ -37,6 +40,7 @@ Respond with one JSON object per turn. To speak to the user, use {"answer":"your
 To use a file tool, output one of the following JSON objects and wait for its result:
 {"action":"overview"}
 {"action":"list","path":"."}
+{"action":"search","query":"literal text","path":"."}
 {"action":"read","path":"filename"}
 {"action":"write","path":"filename","text":"complete new contents"}
 {"action":"edit","path":"filename","old":"exact unique text","new":"replacement"}
@@ -44,6 +48,8 @@ To use a file tool, output one of the following JSON objects and wait for its re
 {"action":"move","path":"source","to":"destination"}
 {"action":"delete","path":"file or empty directory"}
 List and read accept an optional integer offset. Use next_offset from a result to continue.
+Search a directory for a case-sensitive literal to locate symbols or error messages. Matches
+include the workspace path and line number. Narrow the path or query if a limit is reached.
 For questions about what the current project does, use overview to inspect it yourself, even if
 you already listed the directory. The tool returns paths and excerpts. Read more files when needed.
 Explain what the code actually does, cite the files you used, and identify gaps in your coverage.
@@ -242,7 +248,6 @@ def write_text(fd, name, text):
 
 def project_overview(root):
     """Gather a bounded sample using the same workspace boundary as the read tool."""
-    ignored_dirs = {"node_modules", "vendor", "target", "build", "dist", "venv", "__pycache__"}
     ignored_files = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "go.sum"}
     manifests = {"pyproject.toml", "package.json", "cargo.toml", "go.mod", "makefile",
                  "dockerfile", "composer.json", "requirements.txt", "pom.xml", "build.gradle"}
@@ -253,7 +258,7 @@ def project_overview(root):
     visited = 0
     scan_limited = False
     for folder, dirs, files, fd in os.fwalk(".", dir_fd=root, follow_symlinks=False):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ignored_dirs)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in IGNORED_DIRS)
         visited += 1
         for name in sorted(files):
             if visited >= 3000:
@@ -311,17 +316,80 @@ def project_overview(root):
             "paths": paths[:40], "excerpts": excerpts}
 
 
+def search_directory(directory, path, query):
+    """Search regular UTF-8 files relative to a pinned directory descriptor."""
+    if not isinstance(query, str) or not 1 <= len(query) <= 160 or any(c in query for c in "\r\n\0"):
+        raise ValueError("Provide a single-line literal query of 1 to 160 characters.")
+    report = {"matches": [], "files_searched": 0, "skipped_large_files": 0, "unreadable": 0, "limit": None}
+    visited = 0
+    remaining = SEARCH_TOTAL_BYTES
+
+    def count_unreadable(_error):
+        report["unreadable"] += 1
+
+    with closing(os.fwalk(".", dir_fd=directory, follow_symlinks=False, onerror=count_unreadable)) as walk:
+        for folder, dirs, files, fd in walk:
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in IGNORED_DIRS)
+            visited += 1
+            if visited > 3000 or len(Path(folder).parts) > 128:
+                report["limit"] = "directory scan limit"
+                return report
+            for name in sorted(files):
+                visited += 1
+                if visited > 3000:
+                    report["limit"] = "directory scan limit"
+                    return report
+                if name.startswith("."):
+                    continue
+                try:
+                    with open_text(fd, name) as file:
+                        size = os.fstat(file.fileno()).st_size
+                        if size > SEARCH_FILE_BYTES:
+                            report["skipped_large_files"] += 1
+                            continue
+                        if size > remaining:
+                            report["limit"] = "byte limit"
+                            return report
+                        # Cap the read even if the file grows after fstat.
+                        raw = file.buffer.read(size)
+                    remaining -= len(raw)
+                    if b"\0" in raw or len(raw) != size:
+                        continue
+                    contents = raw.decode("utf-8")
+                except OSError as exc:
+                    count_unreadable(exc)
+                    continue
+                except ValueError:
+                    continue
+                report["files_searched"] += 1
+                for number, line in enumerate(contents.splitlines(), 1):
+                    index = line.find(query)
+                    if index < 0:
+                        continue
+                    if len(report["matches"]) == 25:
+                        report["limit"] = "match limit"
+                        return report
+                    start = max(0, index - 40)
+                    snippet = line[start:start + 240]
+                    report["matches"].append({"path": str(Path(path) / folder / name),
+                                              "line": number, "text": snippet})
+    return report
+
+
 def perform(root, call):
     action = call["action"]
     if action == "overview":
         return project_overview(root)
-    with parent_fd(root, call.get("path", "." if action == "list" else "")) as (fd, name):
+    path = call.get("path", "." if action in ("list", "search") else "")
+    with parent_fd(root, path) as (fd, name):
         offset = call.get("offset", 0)
         if type(offset) is not int or offset < 0:
             raise ValueError("offset must be a nonnegative integer.")
-        if action == "list":
+        if action in ("list", "search"):
             directory = os.open(name, DIRECTORY, dir_fd=fd)
             try:
+                if action == "search":
+                    return search_directory(directory, path, call.get("query"))
                 entries = sorted(os.listdir(directory))
             finally:
                 os.close(directory)
@@ -544,6 +612,14 @@ def excerpt(text, limit):
     return raw[:side].decode(errors="ignore") + marker + raw[-side:].decode(errors="ignore")
 
 
+def system_message(shell, resumed):
+    text = SYSTEM + (SHELL_INSTRUCTIONS if shell is not None else " You have no shell tool.")
+    if resumed:
+        text += ("\nA previous session was restored. Its shell jobs ended. Check current files before "
+                 "retrying an interrupted action or relying on an old result.")
+    return {"role": "system", "content": text}
+
+
 class Conversation:
     def __init__(self, journal=None):
         self.journal = journal
@@ -551,6 +627,7 @@ class Conversation:
         self.summary = ""
         self.messages = []
         self.resumed = False
+        self.last_trace = None
 
     def record(self, event):
         if self.journal is not None:
@@ -574,26 +651,30 @@ class Conversation:
                 raise ValueError("Invalid compaction record.")
             self.summary = event["summary"]
             del self.messages[:count]
+        elif kind == "trace":
+            self.last_trace = event
         elif kind == "reset":
             self.summary = ""
             self.messages.clear()
+            self.last_trace = None
         else:
             raise ValueError("Unknown session record.")
 
     def add(self, role, content):
         self.record({"kind": "message", "role": role, "content": content})
 
-    def context(self, model, system, *, force=False, usage=None, active_prompt=None):
+    def context(self, model, system, *, force=False, usage=None, active_prompt=None, trace=None):
         system_text = system["content"]
-        if self.resumed:
-            system_text += ("\nA previous session was restored. Its shell jobs ended. Check current files before "
-                            "retrying an interrupted action or relying on an old result.")
         # While a tool loop is running, reserve room to repeat its actual user request
         # if compaction moves that request out of the recent transcript.
         available = PROMPT_BYTES - len(system_text.encode()) - SUMMARY_BYTES - 160
         if active_prompt is not None:
             available -= 1400
         visible = [{"role": m["role"], "content": excerpt(m["content"], available - 32)} for m in self.messages]
+        if trace is not None:
+            shortened = sum(m != v for m, v in zip(self.messages, visible))
+            if shortened:
+                trace.append({"event": "context", "excerpted_messages": shortened})
         costs = [len(m["content"].encode("utf-8", errors="replace")) + 32 for m in visible]
         if force or sum(costs) > available:
             # Keep recent messages verbatim when they fit, always retaining the newest one.
@@ -627,10 +708,13 @@ class Conversation:
                     notes = response.get("answer") if isinstance(response, dict) else None
                 except ValueError:
                     notes = None
-                if not isinstance(notes, str) or not notes.strip():
+                used_fallback = not isinstance(notes, str) or not notes.strip()
+                if used_fallback:
                     print("  Summary format failed. Keeping excerpts of the earlier messages.")
                     notes = self.summary + "\n" + "\n".join(excerpt(item, 500) for item in batch)
                 self.record({"kind": "compact", "count": len(batch), "summary": excerpt(notes.strip(), SUMMARY_BYTES)})
+                if trace is not None:
+                    trace.append({"event": "compaction", "older_messages": len(batch), "used_fallback": used_fallback})
                 left -= len(batch)
                 del visible[:len(batch)], costs[:len(batch)]
         prefix = [{"role": "system", "content": system_text}]
@@ -703,11 +787,47 @@ def session(resume=None):
         yield memory
 
 
+def tool_event(call, result):
+    fields = ("action", "path", "offset", "to", "query", "command", "job")
+    event = {k: call[k] for k in fields if isinstance(call, dict) and k in call}
+    for key in ("error", "state", "exit_code", "job", "omitted_bytes", "next_offset",
+                "files_searched", "skipped_large_files", "unreadable", "limit", "scan_limited"):
+        if result.get(key) is not None:
+            event[key] = result[key]
+    if "text" in result:
+        event["characters_returned"] = len(result["text"])
+    if "excerpts" in result:
+        event["files"] = [item["path"] for item in result["excerpts"]]
+        event["truncated_files"] = [item["path"] for item in result["excerpts"] if item["truncated"]]
+    if "matches" in result:
+        event["matches"] = [f"{m['path']}:{m['line']}" for m in result["matches"]]
+    if result.get("exit_code") and result.get("output"):
+        event["output_tail"] = result["output"][-1000:]
+    return event
+
+
+def show_trace(record):
+    if record is None:
+        print("No request trace is available for this session.")
+        return
+    print(f"Request: {record['request']!r}\nOutcome: {terminal_text(record['outcome'])}")
+    if not record["events"]:
+        print("  No tools or context changes.")
+    for event in record["events"]:
+        name = event.get("action", event.get("event", "invalid reply"))
+        details = " ".join(f"{k}={v!r}" for k, v in event.items() if k not in ("action", "event"))
+        print(terminal_text(f"  {name} {details}".rstrip()))
+    usage = record["usage"]
+    duration = f"{usage['eval_duration'] / 1e9:.3f}s" if "eval_duration" in usage else "unavailable"
+    print(f"Ollama totals: prompt tokens {usage.get('prompt_eval_count', 'unavailable')}, "
+          f"generated tokens {usage.get('eval_count', 'unavailable')}, generation time {duration}")
+
+
 def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None, usage=None):
     memory.add("user", prompt)
-    system = {"role": "system", "content": SYSTEM + (SHELL_INSTRUCTIONS if shell else " You have no shell tool.")}
+    system = system_message(shell, memory.resumed)
     for _ in range(TURN_LIMIT):
-        messages = memory.context(model, system, usage=usage, active_prompt=prompt)
+        messages = memory.context(model, system, usage=usage, active_prompt=prompt, trace=trace)
         content = chat(model, messages, usage=usage)
         memory.add("assistant", content)
         call = None
@@ -718,8 +838,8 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             if isinstance(call.get("answer"), str) and "action" not in call:
                 print("\n" + terminal_text(call["answer"]))
                 return call["answer"]
-            if read_only and call["action"] not in ("read", "list"):
-                raise ValueError("For this overview, use the supplied excerpts, read, or list.")
+            if read_only and call["action"] not in ("read", "list", "search"):
+                raise ValueError("For this overview, use the supplied excerpts, read, list, or search.")
             if call["action"] in ("shell", "poll", "stop"):
                 if shell is None:
                     raise ValueError("Shell tools require launching with --shell.")
@@ -730,14 +850,9 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 result = perform(root, call)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             result = {"error": str(exc)}
-            print(f"  Tool error: {exc}")
+            print(terminal_text(f"  Tool error: {exc}"))
         if trace is not None:
-            event = {key: call[key] for key in ("action", "path", "to", "command", "job")
-                     if isinstance(call, dict) and key in call}
-            event.update({key: result[key] for key in ("error", "state", "exit_code", "job") if key in result})
-            if result.get("exit_code") and result.get("output"):
-                event["output_tail"] = result["output"][-1000:]
-            trace.append(event)
+            trace.append(tool_event(call, result))
         memory.add("user", "Tool result: " + json.dumps(result, ensure_ascii=False))
     print(f"Stopped after {TURN_LIMIT} model responses.")
     return None
@@ -748,7 +863,7 @@ def converse(model, root, shell, memory):
         import readline  # Enable normal Linux terminal line editing and history.
     except ImportError:
         pass
-    print(f"Workspace: {Path.cwd()}\nEnter a request, /overview, /compact, /reset, or /exit.")
+    print(f"Workspace: {Path.cwd()}\nEnter a request, /overview, /prompt, /trace, /compact, /reset, or /exit.")
     if shell:
         print("Isolated Bash enabled. Use /run COMMAND, /jobs, /logs ID, or /stop ID.")
     while True:
@@ -759,12 +874,18 @@ def converse(model, root, shell, memory):
             return
         if prompt == "/exit":
             return
+        if prompt == "/prompt":
+            print(system_message(shell, memory.resumed)["content"])
+            continue
+        if prompt == "/trace":
+            show_trace(memory.last_trace)
+            continue
         if prompt == "/reset":
             memory.record({"kind": "reset"})
             print("Conversation context cleared.")
             continue
         if prompt == "/compact":
-            memory.context(model, {"role": "system", "content": SYSTEM}, force=True)
+            memory.context(model, system_message(shell, memory.resumed), force=True)
             if memory.summary:
                 print(terminal_text(memory.summary))
             continue
@@ -807,13 +928,26 @@ def converse(model, root, shell, memory):
                 continue
             memory.add("assistant", json.dumps(result))
             continue
-        overview_requested = prompt == "/overview"
-        if overview_requested:
-            report = project_overview(root)
-            prompt = ("Explain the purpose and main components of this project using the files below. "
-                      "Cite paths and use read or list for any missing context. This is a read-only request.\n"
-                      "Workspace data:\n" + json.dumps(report, ensure_ascii=False))
-        run_turn(model, root, shell, memory, prompt, read_only=overview_requested)
+        request = prompt
+        events = []
+        usage = Counter()
+        outcome = "interrupted"
+        try:
+            if request == "/overview":
+                report = project_overview(root)
+                events.append(tool_event({"action": "overview"}, report))
+                prompt = ("Explain the purpose and main components of this project using the files below. "
+                          "Cite paths and use read, list, or search for missing context. This is a read-only request.\n"
+                          "Workspace data:\n" + json.dumps(report, ensure_ascii=False))
+            answer = run_turn(model, root, shell, memory, prompt, read_only=request == "/overview",
+                              trace=events, usage=usage)
+            outcome = "answered" if answer is not None else "turn limit reached"
+        except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
+            outcome = f"failed: {exc}"
+            raise
+        finally:
+            memory.record({"kind": "trace", "request": excerpt(request, 240), "outcome": outcome,
+                           "events": events, "usage": dict(usage)})
 
 
 BENCH_SUITE = "coding-v1"

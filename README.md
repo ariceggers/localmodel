@@ -61,11 +61,22 @@ On multi-GPU hosts, Ollama chooses model placement. The report lists the NVIDIA 
 
 ## Working in a project
 
-The assistant can list, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
+The assistant can list, search, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. The terminal shows which files it opened.
+- `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.
+- `/trace` shows what happened during the last model request. It lists tool calls in order, file reads, search hits, shell exit codes, and any compaction or shortened messages. Token counts and generation time sum the values Ollama reports across the request, including summarization. The launcher saves the trace when the request ends. Use `/trace` after `--resume` to see it again. Both inspection commands run locally and stay out of the model's conversation.
 - `/compact` summarizes earlier messages and keeps recent messages in context. Compaction also runs automatically during long tasks.
 - `/reset` clears the active context. The local transcript retains earlier turns. `/exit` ends the session.
+
+To try search in a checkout of this repo, enter these two lines at `you>`.
+
+```text
+Search for the literal "def run_turn(" and tell me which file and line define it.
+/trace
+```
+
+The model can search without `--shell`. It supplies a case-sensitive literal and an optional directory, which defaults to the project root. Each match includes a workspace-relative path, a 1-based line number, and a text excerpt. Search skips hidden entries, common dependency and build directories, binary files, and files over 1 MiB. Each call returns up to 25 matching lines and reports when it reaches a scan or result limit. A narrower query or directory can help.
 
 ## Inspect and edit the system prompt
 
@@ -95,7 +106,7 @@ nano '+/SYSTEM = """' ./localmodel
 install -Dm755 localmodel "$HOME/.local/bin/localmodel"
 ```
 
-Other model inputs depend on the command. `/overview` sends a generated user request with file excerpts. Compaction uses a separate summarization prompt in `Conversation.context`, which also adds a system reminder on resume to check current files. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
+Other model inputs depend on the command. `/overview` sends a generated user request with file excerpts. Compaction uses a separate summarization prompt in `Conversation.context`. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
 
 ## Resume a session
 
