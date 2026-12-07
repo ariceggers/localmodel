@@ -151,18 +151,22 @@ def grade(source, tests, names):
     return bool(passed), output
 
 
-def local_worker(model):
+def local_worker(model, trace_path):
     root = os.open(".", app.DIRECTORY)
     try:
         trace, usage = [], Counter()
         try:
             answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), sys.stdin.read(),
-                                  trace=trace, usage=usage)
+                                  trace=trace, usage=usage, repair_file="focus.py")
             outcome = "answered" if answer is not None else "turn limit"
+            if trace and trace[-1].get("event") == "repair unchanged":
+                outcome = "unchanged"
         except app.LauncherError as exc:
             outcome = f"failed: {exc}"
-        print(json.dumps({"outcome": outcome, "events": trace, "usage": usage}))
-        return 0 if outcome == "answered" else 1
+        record = json.dumps({"outcome": outcome, "events": trace, "usage": usage})
+        app.save_text(trace_path, record + "\n")
+        print(record)
+        return 0 if outcome in ("answered", "unchanged") else 1
     finally:
         os.close(root)
 
@@ -212,6 +216,7 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
               "module. Preserve their names. You may add imports and nested helpers. Existing module globals and "
               "functions are available when graded. Submit changes on disk. The grader runs the tests separately.") + revision
     log = result_dir / "agent.log"
+    trace_path = result_dir / "agent-trace.json"
     with tempfile.TemporaryDirectory() as temp:
         area = Path(temp)
         project, home = area / "project", area / "home"
@@ -222,7 +227,7 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
                "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
                "OLLAMA_API_BASE": "http://" + app.HOST, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
         if tool == "localmodel":
-            command = [sys.executable, str(SCRIPT), "--local-worker", model]
+            command = [sys.executable, str(SCRIPT), "--local-worker", model, str(trace_path.resolve())]
         else:
             aid_model = "ollama_chat/" + model
             settings = area / "settings.json"
@@ -234,11 +239,18 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
                        "--no-check-update", "--no-analytics", "--no-show-model-warnings", "--yes-always",
                        "--message", prompt, "focus.py"]
         result = invoke(command, project, env, prompt if tool == "localmodel" else "", log, timeout)
-        result.update(tool=tool, issue=issue.name, interventions=0)
+        result.update(tool=tool, issue=issue.name, interventions=0, changed=None)
+        if tool == "localmodel" and trace_path.exists():
+            worker = json.loads(trace_path.read_text())
+            result["outcome"] = worker["outcome"]
+            reads = [e for e in worker["events"] if e.get("action") == "read" and e.get("path") in ("focus.py", "./focus.py") and "error" not in e]
+            result["model_read_target"] = any("reason" not in e for e in reads)
+            result["recovery_read"] = any(e.get("reason") == "repair target unchanged" for e in reads)
         root = os.open(project, app.DIRECTORY)
         draft = None
         try:
             draft = app.bench_read(root, "focus.py")
+            result["changed"] = draft != initial
             submitted = apply_edit(baseline, draft, issue.symbols)
         except (ValueError, SyntaxError, OSError, RecursionError) as exc:
             result.update(passed=False, grading_error=str(exc))
@@ -293,7 +305,7 @@ def compare_case(issue, tool, model, aider, output, timeout, pairs, report):
                     + "\nObserved result (program output):\n" + observation)
         for condition in (("control", "feedback") if pair % 2 else ("feedback", "control")):
             attempt(prefix + condition, draft, pair=pair, condition=condition,
-                    revision=review + (feedback if condition == "feedback" else ""))
+                    revision=(feedback if condition == "feedback" else "") + review)
 
 
 def paired_summary(entries, pair_numbers, score="passed"):
@@ -320,6 +332,7 @@ def main():
     parser.add_argument("--feedback-pairs", type=int, metavar="N",
                         help="Compare N matched context-budget revisions with and without public test feedback (default client: localmodel).")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
+    parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
     if args.feedback_pairs is not None:
@@ -354,7 +367,7 @@ def main():
     with app.bench_workspace({}) as root:
         app.ShellSession(root).close()
     aid_version = subprocess.check_output([aider, "--version"], text=True).strip() if aider else None
-    gpu = app.prepare("ollama:" + model)
+    gpu = app.prepare("ollama:" + model, allow_cpu=args.allow_cpu)
     server_model = next(m for m in app.api("tags")["models"] if app.same_model(m, model))
     if not server_model.get("digest"):
         raise RuntimeError("Ollama returned no digest for the selected model.")
@@ -404,8 +417,8 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == "--local-worker":
-            sys.exit(local_worker(sys.argv[2]))
+        if len(sys.argv) == 4 and sys.argv[1] == "--local-worker":
+            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3])))
         main()
     except (app.LauncherError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"compare_aider: {exc}")

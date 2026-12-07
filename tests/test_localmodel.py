@@ -220,6 +220,32 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_repair_retries_an_explanation_with_the_current_file_then_saves(self):
+        source = self.work / "small file.py"
+        source.write_text("actual = 5\n")
+        memory = app.Conversation()
+        replies = [json.dumps({"answer": "The assertion failed."}),
+                   json.dumps({"action": "edit", "path": source.name, "old": "5", "new": "0"}),
+                   json.dumps({"answer": "edited"})]
+        with patch.object(app, "chat", side_effect=replies) as chat, contextlib.redirect_stdout(io.StringIO()):
+            app.workspace_request("model", self.root, None, memory, '/repair "small file.py" fix the value')
+        self.assertIn("actual = 5", chat.call_args_list[1].args[1][-1]["content"])
+        self.assertEqual(source.read_text(), "actual = 0\n")
+        self.assertEqual(memory.last_trace["outcome"], "answered")
+        self.assertEqual(memory.last_trace["events"][0]["reason"], "repair target unchanged")
+
+    def test_repair_records_unchanged_after_one_retry_including_noop_write(self):
+        source = self.work / "focus.py"
+        source.write_text("original")
+        memory = app.Conversation()
+        responses = [{"action": "write", "path": source.name, "text": "original"},
+                     {"answer": "Fixed it."}, {"answer": "No edit to apply."}]
+        with patch.object(app, "chat", side_effect=map(json.dumps, responses)) as chat, contextlib.redirect_stdout(io.StringIO()) as out:
+            app.workspace_request("demo", self.root, None, memory, "/repair focus.py fix it")
+        self.assertEqual(chat.call_count, 3)
+        self.assertIn("No change saved", out.getvalue())
+        self.assertEqual(memory.last_trace["outcome"], "unchanged")
+
     def test_failed_edits_show_source_and_recover_after_reading_that_file(self):
         source = self.work / "calc.py"
         prefix = "# é\r\n" * 900

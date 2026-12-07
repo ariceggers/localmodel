@@ -1,0 +1,36 @@
+name: Real model feedback benchmark
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  feedback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the sandbox and Ollama
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
+          XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap zstd
+          python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
+          curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
+            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
+      - name: Run three matched pairs with the real model
+        run: |
+          trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
+          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 3 --model qwen2.5-coder:7b \
+            --allow-cpu --output "$RUNNER_TEMP/feedback-results"
+      - name: Preserve the report, patches, and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: feedback-results
+          path: ${{ runner.temp }}/feedback-results/
+          if-no-files-found: warn
+          retention-days: 14

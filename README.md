@@ -49,6 +49,7 @@ open a terminal in the project you want to work on and run `localmodel`. a promp
 | `/models`, `/model id`, `/test` | list available models, select one, or rerun its readiness check. |
 | `/sessions`, `/resume [id]` | list and restore project sessions. |
 | `/diff`, `/review [focus]` | show local git changes or ask the model for a read-only review. |
+| `/repair file request` | repair an existing file and verify that its contents changed. quote paths containing spaces. |
 | `/mcp`, `/mcp connect program [arg ...]`, `/mcp off` | inspect, connect, or disconnect a local tools server. |
 | `/shell on`, `/shell off` | start isolated bash or stop its jobs and disable it. |
 | `/bench [runs] [report]` | benchmark the selected model in disposable projects. |
@@ -143,6 +144,10 @@ results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in 
 ```bash
 python3 benchmarks/compare_aider.py --feedback-pairs 3 --model qwen2.5-coder:7b
 ```
+
+the repair request follows the test output. when localmodel tries to finish with the target unchanged, it reads the file and gives the model one more opportunity to edit. a second unchanged answer is recorded as `unchanged`. each trial reports file changes separately from test scores.
+
+the same suite can run from the manual **real model feedback benchmark** workflow on github actions. it uses the 7b weights on a cpu runner, keeps bubblewrap grading enabled, and uploads the report, patches, and logs. use `--allow-cpu` for the same behavior on a machine without gpu offload.
 
 this runs nine localmodel sessions on the historical `context-budget` issue. for each pair, the model writes one draft. two new sessions then revise identical copies with the same request and time limit. the feedback session also sees the python check for `excerpt("café", 0) == ""` and its actual output on that draft. the control session receives only the revision request. the runner alternates which revision goes first. use `--tool aider --aider /path/to/aider` to run the same experiment with aider.
 
