@@ -220,6 +220,21 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_duplicate_read_finishes_review_with_the_collected_evidence(self):
+        (self.work / "metrics.py").write_text("return 1 / 0\n")
+        read = '{"action":"read","path":"metrics.py"}'
+        memory = app.Conversation()
+        trace = []
+        with patch.object(app, "chat", side_effect=[read, read, "metrics.py divides by zero."]) as chat, \
+                patch.object(app, "perform", wraps=app.perform) as perform, contextlib.redirect_stdout(io.StringIO()):
+            answer = app.run_turn("demo", self.root, None, memory, "Review the changes", read_only=True, trace=trace)
+        perform.assert_called_once()
+        self.assertTrue(chat.call_args.kwargs["plain_text"])
+        self.assertIn("return 1 / 0", chat.call_args.args[1][-1]["content"])
+        self.assertIn("Review the changes", chat.call_args.args[1][-1]["content"])
+        self.assertEqual(trace[-1]["reason"], "repeated inspection")
+        self.assertEqual(json.loads(memory.messages[-1]["content"])["answer"], answer)
+
 
 class McpTests(unittest.TestCase):
     def setUp(self):

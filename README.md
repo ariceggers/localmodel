@@ -137,7 +137,7 @@ The model can search without `--shell`. It supplies a case-sensitive literal and
 
 Type `/diff` to see staged patches, unstaged patches, and untracked file excerpts under the launch directory. It runs offline, including before the first commit, and shows changes from every author. Each tracked patch section is capped at 24 KiB. Untracked output covers up to 24 paths with 2 KiB per text file. The launcher uses Git's stored blobs and built-in conversions. Projects using custom clean filters or text conversion programs can see different output from their usual Git client.
 
-Type `/review` or `/review error handling` to send the changes to the selected model. It receives up to 6,000 bytes of patch context and can list, read, or search for more evidence. File edits, Bash, and MCP calls are disabled for the review turn. Use `/trace` afterward to inspect what the model checked. A clean working tree needs no inference.
+Type `/review` or `/review error handling` to send the changes to the selected model. It receives up to 6,000 bytes of patch context and can list, read, or search for more evidence. If the model repeats an inspection or asks for a ninth one, the harness uses the collected evidence for a final response. File edits, Bash, and MCP calls are disabled for the review turn. Use `/trace` afterward to inspect what the model checked. A clean working tree needs no inference.
 
 ## Project instructions
 
