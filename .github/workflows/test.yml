@@ -6,7 +6,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install shell runtime
@@ -15,6 +15,17 @@ jobs:
           sudo apt-get install -y bubblewrap ripgrep
       - name: Run tests including the live namespace check
         run: sudo env LOCALMODEL_REQUIRE_SANDBOX_TEST=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Start a fresh managed Ollama installation
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
+          XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
+          XDG_CONFIG_HOME: ${{ runner.temp }}/localmodel-config
+        run: |
+          printf '%s\n' /models /exit | ./localmodel
+          test -x "$XDG_DATA_HOME/localmodel/ollama/v0.40.18/amd64/bin/ollama"
+          curl --fail --silent http://127.0.0.1:11434/api/version | python3 -c 'import json, sys; assert json.load(sys.stdin)["version"] == "0.40.18"'
+          printf '%s\n' '/backend http://127.0.0.1:11434/v1' /models /exit | ./localmodel | grep -F 'No models available'
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -23,9 +34,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify tag and extract release notes
         run: |
           version=$(./localmodel --version)
@@ -45,6 +57,21 @@ jobs:
             gh release edit "$GITHUB_REF_NAME" --draft=false
           fi
       - name: Install the published asset and compare it with the tagged source
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ./localmodel update "$GITHUB_REF_NAME"
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA^" 2>/dev/null || true)
+          if [[ -n "$previous" ]]; then
+            ./localmodel update "$previous"
+            installed="$HOME/.local/bin/localmodel"
+            test "$("$installed" --version)" = "localmodel ${previous#v}"
+            if [[ "$(gh release view --json tagName --jq .tagName)" == "$GITHUB_REF_NAME" ]]; then
+              "$installed" update
+            else
+              "$installed" update "$GITHUB_REF_NAME"
+            fi
+          else
+            ./localmodel update "$GITHUB_REF_NAME"
+          fi
           cmp ./localmodel "$HOME/.local/bin/localmodel"
+          "$HOME/.local/bin/localmodel" --version

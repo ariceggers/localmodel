@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from contextlib import closing, contextmanager, ExitStack
 import csv
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import http.client
@@ -12,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shlex
@@ -25,10 +27,19 @@ import tempfile
 import threading
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+OLLAMA_RELEASE = "v0.40.18"
+# Digests published with the official Ollama Linux release assets.
+OLLAMA_ARCHIVES = {
+    "amd64": "b82649006cb5b54ed1237fa2d1a26a7f939a4fd03150033759acbff7ff315adf",
+    "arm64": "63f01dae3b65641866991e75e2aecb7aed8a4041f4c2c3c7d92862c5a47ebed6",
+    "amd64-rocm": "d404a0f936a69ecf7904f228f68cf65021fdf45e4b66db3fb9c8603abd206447",
+    "arm64-jetpack6": "2bcfc41978e6fcd7970a2ea65893816bf736e7e386181b259dc95f1e1e853c33",
+}
 RELEASE_TAG = r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 DEFAULT_MODEL = "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M"
 HOST = "127.0.0.1:11434"
@@ -141,18 +152,50 @@ def update_launcher(version):
 
 
 def model_name(value):
+    if value.startswith("ollama:"):
+        name = value.removeprefix("ollama:")
+        if not re.fullmatch(r"(?:[\w-]+/)?[\w-][\w.-]*(?::[\w-][\w.-]*)?", name, re.ASCII):
+            raise ValueError("Use ollama:NAME[:TAG] for an Ollama library model.")
+        return value
     value = re.sub(r"^(?:https?://)?(?:huggingface\.co|hf\.co)/", "", value.strip()).rstrip("/")
     if not re.fullmatch(r"[\w-]+/[\w-][\w.-]*(?::[\w-][\w.-]*)?", value, re.ASCII):
         raise ValueError("Use a Hugging Face GGUF repo as OWNER/REPO[:QUANT] or its model page URL.")
     return "hf.co/" + value
 
 
-def api(endpoint, payload=None, timeout=300):
-    conn = http.client.HTTPConnection(HOST, timeout=timeout)
+@dataclass(frozen=True)
+class ServerModel:
+    base: str
+    name: str
+
+
+BACKENDS = {"lmstudio": "http://127.0.0.1:1234/v1", "llamacpp": "http://127.0.0.1:8080/v1",
+            "vllm": "http://127.0.0.1:8000/v1"}
+
+
+def server_url(value):
+    if value == "ollama":
+        return None
+    base = BACKENDS.get(value, value).rstrip("/")
+    uri = urlsplit(base)
+    if uri.port == 0:
+        raise ValueError("Choose a valid server port.")
+    if (uri.scheme not in ("http", "https") or not uri.hostname or uri.username is not None
+            or uri.password is not None or uri.query or uri.fragment):
+        raise ValueError("Choose ollama, lmstudio, llamacpp, vllm, or an HTTP(S) API base URL.")
+    return base if uri.path else base + "/v1"
+
+
+def api(endpoint, payload=None, timeout=300, *, base=None):
+    uri = urlsplit(base or f"http://{HOST}/api")
+    transport = http.client.HTTPSConnection if uri.scheme == "https" else http.client.HTTPConnection
+    conn = transport(uri.hostname, uri.port, timeout=timeout)
     try:
         data = None if payload is None else json.dumps(payload).encode()
-        conn.request("GET" if data is None else "POST", "/api/" + endpoint, data,
-                     {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if base and os.environ.get("LOCALMODEL_API_KEY"):
+            headers["Authorization"] = "Bearer " + os.environ["LOCALMODEL_API_KEY"]
+        conn.request("GET" if data is None else "POST", uri.path + "/" + endpoint, data, headers)
         response = conn.getresponse()
         raw = response.read()
         if response.status != 200:
@@ -160,17 +203,83 @@ def api(endpoint, payload=None, timeout=300):
                 reason = json.loads(raw)["error"]
             except (ValueError, KeyError, TypeError):
                 reason = raw[:500].decode(errors="replace")
-            raise LauncherError(f"Ollama {endpoint} failed (HTTP {response.status}): {reason}")
+            raise LauncherError(f"{base or 'Ollama'} {endpoint} failed (HTTP {response.status}): {reason}")
         result = json.loads(raw)
         if not isinstance(result, dict) or "error" in result:
-            raise LauncherError(f"Unexpected Ollama {endpoint} response: {result!r}")
+            raise LauncherError(f"Unexpected {endpoint} response: {result!r}")
         return result
+    except ConnectionRefusedError as exc:
+        if base:
+            raise LauncherError(f"Cannot connect to {base}. Start the local server in its application.") from exc
+        raise
     finally:
         conn.close()
 
 
 def data_path(variable, fallback, filename):
     return Path(os.environ.get(variable) or Path.home() / fallback) / "localmodel" / filename
+
+
+def unpack_runtime(archive, destination, decoder):
+    with subprocess.Popen([*decoder, str(archive)], stdout=subprocess.PIPE) as stream:
+        try:
+            extracted = subprocess.run(["tar", "--extract", "--ignore-zeros", "--no-same-owner",
+                                        "--no-same-permissions", "--file", "-", "--directory", str(destination)],
+                                       stdin=stream.stdout)
+        finally:
+            stream.stdout.close()
+        if extracted.returncode or stream.wait():
+            raise LauncherError("Could not unpack the Ollama archive. Check available disk space.")
+
+
+def ollama_binary(*, install=True):
+    if shutil.which("ollama"):
+        return "ollama"
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    bundles = [arch]
+    if arch == "amd64" and Path("/dev/kfd").exists():
+        bundles.append("amd64-rocm")
+    if arch == "arm64" and Path("/etc/nv_tegra_release").exists():
+        if "R36" in Path("/etc/nv_tegra_release").read_text():
+            bundles.append("arm64-jetpack6")
+    runtime = data_path("XDG_DATA_HOME", ".local/share", "ollama") / OLLAMA_RELEASE / (bundles[-1] or "unknown")
+    executable = runtime / "bin/ollama"
+    if os.access(executable, os.X_OK):
+        return str(executable)
+    if not install:
+        return None
+    if platform.system() != "Linux" or not arch:
+        raise LauncherError("Managed Ollama supports Linux x86_64 and arm64. Use an installed Ollama or /backend URL.")
+    decoder = ["zstd", "-dc"] if shutil.which("zstd") else ["/usr/lib/apt/apt-helper", "cat-file"]
+    if not shutil.which("tar") or not shutil.which(decoder[0]):
+        raise LauncherError("Managed Ollama needs tar and zstd (or apt-helper on Ubuntu/Debian).")
+    runtime.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as resources:
+        fd = os.open(runtime.parent, DIRECTORY)
+        resources.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.access(executable, os.X_OK):
+            return str(executable)
+        staging = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=runtime.parent)))
+        unpacked = staging / "runtime"
+        unpacked.mkdir()
+        archive = staging / "runtime.tar.zst"
+        for bundle in bundles:
+            name = f"ollama-linux-{bundle}.tar.zst"
+            print(f"Installing Ollama {OLLAMA_RELEASE}: downloading {name} …", flush=True)
+            url = f"https://github.com/ollama/ollama/releases/download/{OLLAMA_RELEASE}/{name}"
+            digest = hashlib.sha256()
+            with urlopen(url, timeout=120) as response, archive.open("wb") as sink:
+                while chunk := response.read(1024 * 1024):
+                    digest.update(chunk)
+                    sink.write(chunk)
+            if digest.hexdigest() != OLLAMA_ARCHIVES[bundle]:
+                raise LauncherError(f"Ollama archive checksum mismatch for {name}.")
+            unpack_runtime(archive, unpacked, decoder)
+        if not os.access(unpacked / "bin/ollama", os.X_OK):
+            raise LauncherError("Ollama archive did not contain bin/ollama.")
+        unpacked.rename(runtime)
+    return str(executable)
 
 
 def connect():
@@ -184,20 +293,31 @@ def connect():
 
     log = data_path("XDG_STATE_HOME", ".local/state", "ollama.log")
     log.parent.mkdir(parents=True, exist_ok=True)
-    print("Starting Ollama on " + HOST, flush=True)
-    with log.open("ab") as output:
-        server = subprocess.Popen(["ollama", "serve"], env={**os.environ, "OLLAMA_HOST": HOST},
-                                  cwd=Path.home(), stdin=subprocess.DEVNULL, stdout=output,
-                                  stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(100):
+    with ExitStack() as resources:
+        fd = os.open(log.parent, DIRECTORY)
+        resources.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # Another launcher may have started the server while we waited for the lock.
         try:
             api("version", timeout=2)
             return
         except ConnectionRefusedError:
-            if server.poll() is not None:
-                break
-            time.sleep(0.1)
-    raise LauncherError(f"Ollama could not start on {HOST}. See {log}.")
+            pass
+        binary = ollama_binary()
+        print("Starting Ollama on " + HOST, flush=True)
+        with log.open("ab") as output:
+            server = subprocess.Popen([binary, "serve"], env={**os.environ, "OLLAMA_HOST": HOST},
+                                      cwd=Path.home(), stdin=subprocess.DEVNULL, stdout=output,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
+        for _ in range(100):
+            try:
+                api("version", timeout=2)
+                return
+            except ConnectionRefusedError:
+                if server.poll() is not None:
+                    break
+                time.sleep(0.1)
+        raise LauncherError(f"Ollama could not start on {HOST}. See {log}.")
 
 
 def same_model(record, model):
@@ -207,8 +327,23 @@ def same_model(record, model):
 
 
 def chat(model, messages, max_tokens=2048, usage=None):
+    if isinstance(model, ServerModel):
+        result = api("chat/completions", {"model": model.name, "messages": messages, "stream": False,
+                     "temperature": TEMPERATURE, "max_tokens": max_tokens}, base=model.base)
+        try:
+            content = result["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LauncherError("The server returned no assistant message.") from exc
+        if not isinstance(content, str) or not content.strip():
+            raise LauncherError("The server returned an empty assistant message.")
+        counts = result.get("usage")
+        if usage is not None and isinstance(counts, dict):
+            for src, dest in (("prompt_tokens", "prompt_eval_count"), ("completion_tokens", "eval_count")):
+                if type(counts.get(src)) is int:
+                    usage[dest] += counts[src]
+        return content
     result = api("chat", {
-        "model": model, "messages": messages, "format": "json", "stream": False, "think": False,
+        "model": model.removeprefix("ollama:"), "messages": messages, "format": "json", "stream": False, "think": False,
         "keep_alive": "5m", "options": {"num_ctx": CONTEXT, "num_predict": max_tokens,
                                         "temperature": TEMPERATURE},
     })
@@ -223,13 +358,21 @@ def chat(model, messages, max_tokens=2048, usage=None):
 
 
 def prepare(model):
-    connect()
-    if not any(same_model(m, model) for m in api("tags")["models"]):
-        print(f"Downloading {model} from Hugging Face …", flush=True)
-        pull = subprocess.run(["ollama", "pull", model], env={**os.environ, "OLLAMA_HOST": HOST})
-        if pull.returncode:
-            raise LauncherError("Download failed. Check the GGUF repository, quantization tag and connection.")
-    print(f"Testing {model} …", flush=True)
+    if not isinstance(model, ServerModel):
+        connect()
+        wire_name = model.removeprefix("ollama:")
+        if not any(same_model(m, wire_name) for m in api("tags")["models"]):
+            print(f"Downloading {wire_name} …", flush=True)
+            binary = ollama_binary(install=False)
+            if binary:
+                pull = subprocess.run([binary, "pull", wire_name], env={**os.environ, "OLLAMA_HOST": HOST})
+                if pull.returncode:
+                    raise LauncherError("Download failed. Check the GGUF repository, quantization tag and connection.")
+            else:
+                pulled = api("pull", {"model": wire_name, "stream": False}, timeout=3600)
+                if pulled.get("status") != "success":
+                    raise LauncherError(f"Ollama did not finish pulling the model: {pulled}")
+    print(terminal_text(f"Testing {model.name if isinstance(model, ServerModel) else model} …"), flush=True)
     probe = '{"answer":"ready"}'
     reply = chat(model, [{"role": "user", "content": "Reply with exactly this JSON object: " + probe}], 128)
     try:
@@ -238,7 +381,10 @@ def prepare(model):
         answer = None
     if answer != {"answer": "ready"}:
         raise LauncherError(f"The model failed the JSON instruction test. It replied {reply[:200]!r}.")
-    loaded = next((m for m in api("ps")["models"] if same_model(m, model)), {})
+    if isinstance(model, ServerModel):
+        print("JSON check passed. Check GPU offload in the server application.")
+        return {"backend": model.base, "size_vram": None}
+    loaded = next((m for m in api("ps")["models"] if same_model(m, wire_name)), {})
     vram = loaded.get("size_vram", 0)
     if type(vram) is not int or vram <= 0:
         raise LauncherError("Ollama reported no GPU memory for this model. Check nvidia-smi and ollama ps.")
@@ -695,9 +841,11 @@ def system_message(shell, resumed):
 
 
 class Conversation:
-    def __init__(self, journal=None):
+    def __init__(self, journal=None, journal_path=None):
         self.journal = journal
+        self.journal_path = journal_path
         self.model = None
+        self.backend = None
         self.summary = ""
         self.messages = []
         self.resumed = False
@@ -714,6 +862,7 @@ class Conversation:
         kind = event["kind"]
         if kind in ("start", "model"):
             self.model = event["model"]
+            self.backend = event.get("backend")
         elif kind == "message":
             role, content = event["role"], event["content"]
             if role not in ("user", "assistant") or not isinstance(content, str):
@@ -840,7 +989,7 @@ def session(resume=None):
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise LauncherError("That session is already open in another terminal.") from exc
-        memory = Conversation(file)
+        memory = Conversation(file, path)
         if resume is not None:
             file.seek(0)
             pos = 0
@@ -857,7 +1006,7 @@ def session(resume=None):
                 except (ValueError, TypeError, KeyError) as exc:
                     raise LauncherError(f"Cannot read session {path.stem} at byte {pos}: {exc}") from exc
                 pos += len(line)
-            if not memory.model:
+            if not isinstance(memory.model, str):
                 raise LauncherError("The saved session has no model header.")
             memory.resumed = True
         print(f"Session {path.stem}" + (" resumed." if resume is not None else " created."))
@@ -896,7 +1045,7 @@ def show_trace(record):
         print(terminal_text(f"  {name} {details}".rstrip()))
     usage = record["usage"]
     duration = f"{usage['eval_duration'] / 1e9:.3f}s" if "eval_duration" in usage else "unavailable"
-    print(f"Ollama totals: prompt tokens {usage.get('prompt_eval_count', 'unavailable')}, "
+    print(f"Model totals: prompt tokens {usage.get('prompt_eval_count', 'unavailable')}, "
           f"generated tokens {usage.get('eval_count', 'unavailable')}, generation time {duration}")
 
 
@@ -919,7 +1068,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 raise ValueError("For this overview, use the supplied excerpts, read, list, or search.")
             if call["action"] in ("shell", "poll", "stop"):
                 if shell is None:
-                    raise ValueError("Shell tools require launching with --shell.")
+                    raise ValueError("Shell tools require /shell on or the --shell flag.")
                 result = shell.action(call)
                 show_job(result)
             else:
@@ -935,96 +1084,64 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     return None
 
 
-def converse(model, root, shell, memory):
+def workspace_request(model, root, shell, memory, prompt):
+    verb, _, argument = prompt.partition(" ")
+    if verb in ("/run", "/jobs", "/logs", "/stop"):
+        if not shell:
+            print("Enable Bash with /shell on.")
+            return
+        if verb == "/jobs":
+            for i, job in shell.jobs.items():
+                status = f"exit {job.process.returncode}" if job.done.is_set() else "running"
+                print(f"  {i}  {status}  {job.command!r}")
+            if not shell.jobs:
+                print("No jobs in this session.")
+            return
+        memory.add("user", prompt)
+        try:
+            if verb == "/run":
+                result = shell.action({"action": "shell", "command": argument})
+            else:
+                action = "stop" if verb == "/stop" else "poll"
+                query = {"action": action, "job": int(argument)}
+                result = shell.action(query, wait=0.25)
+                if verb == "/logs":
+                    try:
+                        while result["state"] == "running":
+                            if result["output"]:
+                                show_job(result)
+                            result = shell.action(query, wait=0.25)
+                    except KeyboardInterrupt:
+                        memory.add("assistant", "Stopped following the shell log.")
+                        print(f"Stopped following job {query['job']}. Use /stop {query['job']} to terminate it.")
+                        return
+            show_job(result)
+        except (OSError, ValueError) as exc:
+            memory.add("assistant", f"Shell error: {exc}")
+            print(f"  Shell error: {exc}")
+            return
+        memory.add("assistant", json.dumps(result))
+        return
+    request = prompt
+    events = []
+    usage = Counter()
+    outcome = "interrupted"
     try:
-        import readline  # Enable normal Linux terminal line editing and history.
-    except ImportError:
-        pass
-    print(f"Workspace: {Path.cwd()}\nEnter a request, /overview, /prompt, /trace, /compact, /reset, or /exit.")
-    if shell:
-        print("Isolated Bash enabled. Use /run COMMAND, /jobs, /logs ID, or /stop ID.")
-    while True:
-        try:
-            prompt = input("\nyou> ").strip()
-        except EOFError:
-            print()
-            return
-        if prompt == "/exit":
-            return
-        if prompt == "/prompt":
-            print(system_message(shell, memory.resumed)["content"])
-            continue
-        if prompt == "/trace":
-            show_trace(memory.last_trace)
-            continue
-        if prompt == "/reset":
-            memory.record({"kind": "reset"})
-            print("Conversation context cleared.")
-            continue
-        if prompt == "/compact":
-            memory.context(model, system_message(shell, memory.resumed), force=True)
-            if memory.summary:
-                print(terminal_text(memory.summary))
-            continue
-        if not prompt:
-            continue
-        verb, _, argument = prompt.partition(" ")
-        if verb in ("/run", "/jobs", "/logs", "/stop"):
-            if not shell:
-                print("Launch with --shell to use Bash and job commands.")
-                continue
-            if verb == "/jobs":
-                for i, job in shell.jobs.items():
-                    status = f"exit {job.process.returncode}" if job.done.is_set() else "running"
-                    print(f"  {i}  {status}  {job.command!r}")
-                if not shell.jobs:
-                    print("No jobs in this session.")
-                continue
-            memory.add("user", prompt)
-            try:
-                if verb == "/run":
-                    result = shell.action({"action": "shell", "command": argument})
-                else:
-                    action = "stop" if verb == "/stop" else "poll"
-                    query = {"action": action, "job": int(argument)}
-                    result = shell.action(query, wait=0.25)
-                    if verb == "/logs":
-                        try:
-                            while result["state"] == "running":
-                                if result["output"]:
-                                    show_job(result)
-                                result = shell.action(query, wait=0.25)
-                        except KeyboardInterrupt:
-                            memory.add("assistant", "Stopped following the shell log.")
-                            print(f"Stopped following job {query['job']}. Use /stop {query['job']} to terminate it.")
-                            continue
-                show_job(result)
-            except (OSError, ValueError) as exc:
-                memory.add("assistant", f"Shell error: {exc}")
-                print(f"  Shell error: {exc}")
-                continue
-            memory.add("assistant", json.dumps(result))
-            continue
-        request = prompt
-        events = []
-        usage = Counter()
-        outcome = "interrupted"
-        try:
-            if request == "/overview":
-                report = project_overview(root)
-                events.append(tool_event({"action": "overview"}, report))
-                prompt = ("Explain the purpose and main components of this project using the files below. "
-                          "Cite paths and use read, list, or search for missing context. This is a read-only request.\n"
-                          "Workspace data:\n" + json.dumps(report, ensure_ascii=False))
-            answer = run_turn(model, root, shell, memory, prompt, read_only=request == "/overview",
-                              trace=events, usage=usage)
-            outcome = "answered" if answer is not None else "turn limit reached"
-        except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
-            outcome = f"failed: {exc}"
-            raise
-        finally:
-            memory.record({"kind": "trace", "request": excerpt(request, 240), "outcome": outcome,
-                           "events": events, "usage": dict(usage)})
+        if request == "/overview":
+            report = project_overview(root)
+            events.append(tool_event({"action": "overview"}, report))
+            prompt = ("Explain the purpose and main components of this project using the files below. "
+                      "Cite paths and use read, list, or search for missing context. This is a read-only request.\n"
+                      "Workspace data:\n" + json.dumps(report, ensure_ascii=False))
+        answer = run_turn(model, root, shell, memory, prompt, read_only=request == "/overview",
+                          trace=events, usage=usage)
+        outcome = "answered" if answer is not None else "turn limit reached"
+    except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
+        outcome = f"failed: {exc}"
+        raise
+    finally:
+        memory.record({"kind": "trace", "request": excerpt(request, 240), "outcome": outcome,
+                       "events": events, "usage": dict(usage)})
 
 
 BENCH_SUITE = "coding-v1"
@@ -1191,7 +1308,8 @@ def nvidia_inventory():
 
 def benchmark(models, runs, output):
     report = {"suite": BENCH_SUITE, "grader_version": 2, "runs_per_task": runs, "tasks": list(BENCH_TASKS),
-              "context_tokens": CONTEXT, "temperature": TEMPERATURE, "turn_limit": TURN_LIMIT,
+              "context_tokens": None if any(isinstance(m, ServerModel) for m in models) else CONTEXT,
+              "temperature": TEMPERATURE, "turn_limit": TURN_LIMIT,
               "host_nvidia_inventory": nvidia_inventory(), "models": []}
     for gpu in report["host_nvidia_inventory"]["devices"]:
         print(f"Host GPU {gpu['index']}: {gpu['name']} ({gpu['memory_mib']} MiB)")
@@ -1204,14 +1322,15 @@ def benchmark(models, runs, output):
         print("Benchmark shell isolation check passed.", flush=True)
     for model in models:
         trials = []
-        entry = {"model": model, "trials": trials, "summary": bench_summary(trials), "status": "running"}
+        entry = {"model": model.name if isinstance(model, ServerModel) else model, "trials": trials,
+                 "summary": bench_summary(trials), "status": "running"}
         report["models"].append(entry)
         checkpoint()
         try:
             entry.update(prepare(model))
             for repetition in range(1, runs + 1):
                 for task in BENCH_TASKS:
-                    print(f"\n{model} | {task} | run {repetition}/{runs}", flush=True)
+                    print(f"\n{entry['model']} | {task} | run {repetition}/{runs}", flush=True)
                     trial = bench_trial(model, task, repetition)
                     trials.append(trial)
                     entry["summary"] = bench_summary(trials)
@@ -1222,7 +1341,7 @@ def benchmark(models, runs, output):
             entry["status"] = "complete"
         except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
             entry.update(status="error", error=str(exc))
-            print(f"Benchmark error for {model}: {exc}", file=sys.stderr)
+            print(f"Benchmark error for {entry['model']}: {exc}", file=sys.stderr)
         checkpoint()
     print("\nModel | passed/graded | pass rate | median seconds | tool calls")
     for entry in report["models"]:
@@ -1234,6 +1353,211 @@ def benchmark(models, runs, output):
               f"{summary['total_tool_calls']} ({entry['status']})")
     if any(entry["status"] == "error" for entry in report["models"]):
         raise LauncherError("Benchmark incomplete. See the model error above.")
+
+
+def list_sessions():
+    paths = session_paths(sessions_dir())
+    if not paths:
+        print("No saved sessions for this directory.")
+    for path in paths:
+        updated = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(path.stat().st_mtime))
+        print(f"{path.stem}  {updated}")
+
+
+def available_models(base):
+    if base is None:
+        connect()
+        names = [m["name"] for m in api("tags")["models"]]
+        return sorted(n if n.startswith("hf.co/") else "ollama:" + n for n in names)
+    models = api("models", base=base).get("data")
+    if not isinstance(models, list):
+        raise LauncherError(f"{base}/models did not return a model list.")
+    return sorted(m["id"] for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)
+                  and m["id"] and m["id"].isprintable())
+
+
+COMMAND_HELP = """
+/backend [ollama|lmstudio|llamacpp|vllm|URL]   Show or select the inference server
+/models                  List available models on that backend
+/model [ID]              Show the selection, or test and select a model
+/test [ID]               Retest the selection, or test and select ID
+/sessions, /resume [ID]  List or restore sessions for this directory
+/shell [on|off]          Toggle isolated Bash, or set it explicitly
+/run COMMAND, /jobs, /logs ID, /stop ID
+/bench [RUNS] [REPORT]   Benchmark the selected model
+/overview, /prompt, /trace, /compact, /reset
+/version, /update [VERSION], /help, /exit
+""".strip()
+
+
+class InteractiveChat:
+    def __init__(self, root):
+        self.root = root
+        self.config = data_path("XDG_CONFIG_HOME", ".config", "model")
+        self.backend_config = self.config.with_name("backend.json")
+        self.base = None
+        self.name = self.ollama_default()
+        if self.backend_config.exists():
+            settings = json.loads(self.backend_config.read_text())
+            if settings.get("url"):
+                self.base = server_url(settings["url"])
+                self.name = settings.get("model", "")
+        self.ready = None
+        self.shell = None
+        self.journal = ExitStack()
+        self.memory = Conversation()
+
+    def ollama_default(self):
+        try:
+            return self.config.read_text().strip()
+        except FileNotFoundError:
+            return DEFAULT_MODEL
+
+    def close(self):
+        self.journal.close()
+        if self.shell is not None:
+            self.shell.close()
+
+    def set_shell(self, enable):
+        if enable and self.shell is None:
+            self.shell = ShellSession(self.root)
+        elif not enable and self.shell is not None:
+            self.shell.close()
+            self.shell = None
+        print("Shell isolation check passed." if enable else "Isolated Bash disabled.")
+
+    def resolve(self, name):
+        if self.base is None:
+            return model_name(name)
+        if not name:
+            ids = available_models(self.base)
+            if len(ids) != 1:
+                raise LauncherError("Choose a server model with /models and /model ID.")
+            name = ids[0]
+        return ServerModel(self.base, name)
+
+    def check(self, name=None, *, save=False, force=False):
+        selected = self.resolve(self.name if name is None else name)
+        if force or selected != self.ready:
+            prepare(selected)
+        name = selected.name if isinstance(selected, ServerModel) else selected
+        if save:
+            if self.base is None:
+                save_text(self.config, name + "\n")
+                self.backend_config.unlink(missing_ok=True)
+            else:
+                save_text(self.backend_config, json.dumps({"url": self.base, "model": name}))
+        self.name, self.ready = name, selected
+        if self.memory.journal and (name, self.base) != (self.memory.model, self.memory.backend):
+            self.memory.record({"kind": "model", "model": name, "backend": self.base})
+        return selected
+
+    def start_journal(self):
+        if self.memory.journal is None:
+            self.memory = self.journal.enter_context(session())
+            self.memory.record({"kind": "start", "version": 1, "model": self.name, "backend": self.base,
+                                "workspace": os.getcwd()})
+
+    def resume(self, selection):
+        # Acquire and validate the new journal before releasing the current one.
+        if self.memory.journal:
+            current = self.memory.journal_path
+            if selection == current.stem or (selection == "latest" and session_paths(sessions_dir())[:1] == [current]):
+                print(f"Session {current.stem} is already active.")
+                return
+        with ExitStack() as opened:
+            memory = opened.enter_context(session(selection))
+            base = server_url(memory.backend) if memory.backend else None
+            if self.shell is not None:
+                self.set_shell(False)
+            self.journal.close()
+            self.journal = opened.pop_all()
+        self.memory, self.base, self.name, self.ready = memory, base, memory.model, None
+
+    def command(self, prompt):
+        verb, _, argument = prompt.partition(" ")
+        argument = argument.strip()
+        if verb == "/help":
+            print(COMMAND_HELP)
+        elif verb == "/version":
+            print(f"localmodel {VERSION}")
+        elif verb == "/update":
+            update_launcher(argument or None)
+            print("Restart localmodel to use the installed launcher.")
+        elif verb == "/backend":
+            if argument:
+                base = server_url(argument)
+                name = self.name if base == self.base else ("" if base else self.ollama_default())
+                save_text(self.backend_config, json.dumps({"url": base, "model": name}))
+                if base != self.base:
+                    self.base, self.name, self.ready = base, name, None
+            print("Backend:", self.base or "ollama")
+        elif verb == "/models":
+            ids = available_models(self.base)
+            print(terminal_text("\n".join(ids)) if ids else "No models available. Use /model to select one.")
+        elif verb == "/model":
+            if argument:
+                self.check(argument, save=True, force=True)
+            print("Model:", self.name or "Choose a model with /models and /model ID.")
+        elif verb == "/test":
+            self.check(argument or None, save=bool(argument), force=True)
+        elif verb == "/shell":
+            if argument not in ("", "on", "off"):
+                raise ValueError("Use /shell on or /shell off.")
+            self.set_shell(argument == "on" if argument else self.shell is None)
+        elif verb == "/sessions":
+            list_sessions()
+        elif verb == "/resume":
+            self.resume(argument or "latest")
+        elif verb == "/prompt":
+            print(system_message(self.shell, self.memory.resumed)["content"])
+        elif verb == "/trace":
+            show_trace(self.memory.last_trace)
+        elif verb == "/reset":
+            self.memory.record({"kind": "reset"})
+            print("Conversation context cleared.")
+        elif verb == "/compact":
+            if len(self.memory.messages) < 2:
+                print("No earlier messages to compact.")
+            else:
+                self.memory.context(self.check(), system_message(self.shell, self.memory.resumed), force=True)
+                if self.memory.summary:
+                    print(terminal_text(self.memory.summary))
+        elif verb == "/bench":
+            parts = shlex.split(argument)
+            runs = int(parts[0]) if parts else 3
+            if runs < 1 or len(parts) > 2:
+                raise ValueError("Use /bench [positive run count] [output file].")
+            benchmark([self.resolve(self.name)], runs, Path(parts[1]) if len(parts) == 2 else None)
+        elif verb in ("/run", "/jobs", "/logs", "/stop"):
+            if self.shell and verb != "/jobs":
+                self.start_journal()
+            workspace_request(None, self.root, self.shell, self.memory, prompt)
+        elif verb.startswith("/") and verb != "/overview":
+            print(f"Unknown command {verb!r}. Use /help.")
+        else:
+            model = self.check()
+            self.start_journal()
+            workspace_request(model, self.root, self.shell, self.memory, prompt)
+
+    def interact(self):
+        try:
+            import readline
+        except ImportError:
+            pass
+        print(f"Workspace: {Path.cwd()}\nEnter a request or /help.")
+        while True:
+            try:
+                prompt = input("\nyou> ").strip()
+                if prompt == "/exit":
+                    return
+                if prompt:
+                    self.command(prompt)
+            except EOFError:
+                print()
+                return
+            except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
+                print(terminal_text(f"localmodel: {exc}"))
 
 
 def main():
@@ -1264,51 +1588,26 @@ def main():
     if args.command == "bench" and (args.runs < 1 or args.test_only or args.sessions or args.resume is not None):
         parser.error("bench requires --runs >= 1 and runs independently of chat sessions and --test-only")
     if args.sessions:
-        paths = session_paths(sessions_dir())
-        if not paths:
-            print("No saved sessions for this directory.")
-        for path in paths:
-            updated = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(path.stat().st_mtime))
-            print(f"{path.stem}  {updated}")
+        list_sessions()
         return
-    if not shutil.which("ollama"):
-        raise LauncherError("Install Ollama for Linux from https://ollama.com/download/linux and retry.")
-    config = data_path("XDG_CONFIG_HOME", ".config", "model")
-    with ExitStack() as sessions, ExitStack() as resources:
-        memory = sessions.enter_context(session(args.resume)) if args.resume is not None else None
-        selections = [args.model] if args.model else []
-        if args.command == "bench":
-            selections.extend(args.bench_models or [])
-        if not selections:
-            if memory is not None:
-                selections.append(memory.model)
-            else:
-                try:
-                    selections.append(config.read_text().strip())
-                except FileNotFoundError:
-                    selections.append(DEFAULT_MODEL)
-        models = list(dict.fromkeys(model_name(value) for value in selections))
-        if args.command == "bench":
-            benchmark(models, args.runs, args.output)
-            return
-        model = models[0]
-        root = os.open(".", DIRECTORY)
-        resources.callback(os.close, root)
-        shell = None
-        if args.shell:
-            shell = resources.enter_context(closing(ShellSession(root)))
-            print("Shell isolation check passed.")
-        prepare(model)
-        if args.model is not None:
-            save_text(config, model + "\n")
-        if args.test_only:
-            return
-        if memory is None:
-            memory = sessions.enter_context(session())
-            memory.record({"kind": "start", "version": 1, "model": model, "workspace": os.getcwd()})
-        elif model != memory.model:
-            memory.record({"kind": "model", "model": model})
-        converse(model, root, shell, memory)
+    root = os.open(".", DIRECTORY)
+    try:
+        with closing(InteractiveChat(root)) as current:
+            if args.command == "bench":
+                names = ([args.model] if args.model else []) + (args.bench_models or [])
+                models = list(dict.fromkeys(current.resolve(name) for name in names or [current.name]))
+                benchmark(models, args.runs, args.output)
+                return
+            if args.resume is not None:
+                current.resume(args.resume)
+            if args.shell:
+                current.set_shell(True)
+            if args.model or args.test_only or args.resume is not None or args.shell:
+                current.check(args.model, save=bool(args.model))
+            if not args.test_only:
+                current.interact()
+    finally:
+        os.close(root)
 
 
 if __name__ == "__main__":
