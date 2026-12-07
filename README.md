@@ -67,6 +67,36 @@ The assistant can list, read, write, edit, rename, and delete files under the la
 - `/compact` summarizes earlier messages and keeps recent messages in context. Compaction also runs automatically during long tasks.
 - `/reset` clears the active context. The local transcript retains earlier turns. `/exit` ends the session.
 
+## Inspect and edit the system prompt
+
+For an ordinary chat turn, the launcher sends your input as a user message. Its instructions go in a separate system message before the conversation history. When the model calls a tool, the launcher sends the result back in a follow-up message. The chat instructions live in two strings in the [launcher source](./localmodel).
+
+- `SYSTEM` tells the model how to inspect files, request tools with JSON, and return a final answer.
+- `SHELL_INSTRUCTIONS` adds the Bash, poll, and stop actions when you launch with `--shell`. In file-only mode the launcher adds the sentence `You have no shell tool.`
+
+To see the exact wording in your installed copy, enter `/exit` if you're at `you>`, then run this in your terminal.
+
+```bash
+sed -n -e '/^SYSTEM = """/,/"""$/p' -e '/^SHELL_INSTRUCTIONS = """/,/"""$/p' "$(command -v localmodel)"
+```
+
+To edit the installed prompt, open Nano directly at the base instructions.
+
+```bash
+nano '+/SYSTEM = """' "$(command -v localmodel)"
+```
+
+Edit the prose inside the triple quotes. The shell instructions are directly below. Keep the JSON action names, fields, and `{"answer":"..."}` format so the launcher can process replies. Save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**. Restart `localmodel` in your project to load the edit. The launcher enforces workspace access and the `--shell` flag in Python.
+
+Reinstalling overwrites the installed copy. To keep an edit in your checkout, run these commands from the cloned repository.
+
+```bash
+nano '+/SYSTEM = """' ./localmodel
+install -Dm755 localmodel "$HOME/.local/bin/localmodel"
+```
+
+Other model inputs depend on the command. `/overview` sends a generated user request with file excerpts. Compaction uses a separate summarization prompt in `Conversation.context`, which also adds a system reminder on resume to check current files. The startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
+
 ## Resume a session
 
 Run these commands in the same project directory. Bare `localmodel` starts a new session.
