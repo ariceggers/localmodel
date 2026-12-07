@@ -4,6 +4,7 @@
 import argparse
 import ast
 import difflib
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +70,26 @@ ISSUES = (
           "After three consecutive malformed replies raise a descriptive LauncherError mentioning three, "
           "leave a short reply_excerpt in the trace, and reset the counter on a valid action."),
 )
+
+# Use the same reconstructed launcher as the private grader, including its module globals.
+PUBLIC_EXAMPLE = '''from runpy import run_path
+
+excerpt = run_path("localmodel")["excerpt"]
+actual = excerpt("café", 0)
+assert actual == "", f"expected an empty string, got {actual!r}"
+print("PASS")
+'''
+
+
+def public_example(source):
+    with app.bench_workspace({"localmodel": source, "public_example.py": PUBLIC_EXAMPLE}) as root:
+        with closing(app.ShellSession(root)) as shell:
+            result = shell.action({"action": "shell", "command": "/usr/bin/python3 -I -B public_example.py"}, wait=5)
+    if result["state"] == "running":
+        return False, "Public example timed out."
+    output = app.terminal_text(result["output"]).strip()
+    passed = result["exit_code"] == 0 and output.splitlines()[-1:] == ["PASS"]
+    return passed, f"Exit {result['exit_code']}\n" + app.excerpt(output, 1200)
 
 
 def git(*args):
@@ -184,18 +206,18 @@ def verify(issues):
         print(f"{issue.name}: baseline fails, reference passes", flush=True)
 
 
-def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout):
+def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initial, revision=""):
     result_dir.mkdir()
     prompt = (issue.request + " Read and edit focus.py. It contains the editable definitions from a larger Python "
               "module. Preserve their names. You may add imports and nested helpers. Existing module globals and "
-              "functions are available when graded. Submit changes on disk. The grader runs the tests separately.")
+              "functions are available when graded. Submit changes on disk. The grader runs the tests separately.") + revision
     log = result_dir / "agent.log"
     with tempfile.TemporaryDirectory() as temp:
         area = Path(temp)
         project, home = area / "project", area / "home"
         project.mkdir()
         home.mkdir()
-        (project / "focus.py").write_text(focus(baseline, issue.symbols))
+        (project / "focus.py").write_text(initial, encoding="utf-8")
         env = {"HOME": str(home), "PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8",
                "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
                "OLLAMA_API_BASE": "http://" + app.HOST, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
@@ -214,11 +236,13 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout):
         result = invoke(command, project, env, prompt if tool == "localmodel" else "", log, timeout)
         result.update(tool=tool, issue=issue.name, interventions=0)
         root = os.open(project, app.DIRECTORY)
+        draft = None
         try:
-            submitted = apply_edit(baseline, app.bench_read(root, "focus.py"), issue.symbols)
+            draft = app.bench_read(root, "focus.py")
+            submitted = apply_edit(baseline, draft, issue.symbols)
         except (ValueError, SyntaxError, OSError, RecursionError) as exc:
             result.update(passed=False, grading_error=str(exc))
-            return result
+            return result, draft, None
         finally:
             os.close(root)
     patch = difflib.unified_diff(baseline.splitlines(True), submitted.splitlines(True), "a/localmodel", "b/localmodel")
@@ -226,7 +250,64 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout):
     passed, output = grade(submitted, tests, issue.tests)
     (result_dir / "tests.log").write_text(output)
     result["passed"] = passed
-    return result
+    return result, draft, submitted
+
+
+def compare_case(issue, tool, model, aider, output, timeout, pairs, report):
+    parent, source, tests = inputs(issue)
+    initial = focus(source, issue.symbols)
+
+    def attempt(folder, initial, *, pair=None, condition=None, revision=""):
+        print(f"{folder}: running {tool}", flush=True)
+        record = next((m for m in app.api("tags")["models"] if app.same_model(m, model)), {})
+        if record.get("digest") != report["digest"]:
+            raise RuntimeError("Model digest changed during comparison.")
+        entry, draft, submitted = trial(issue, source, tests, tool, model, aider, output / folder, timeout, initial, revision)
+        entry.update(base_commit=parent, reference_commit=issue.fix)
+        if pair is not None:
+            entry.update(pair=pair, condition=condition, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
+                         public_passed=None)
+            if draft is not None:
+                (output / folder / "focus.py").write_text(draft, encoding="utf-8")
+            if submitted is not None:
+                entry["public_passed"], feedback = public_example(submitted)
+                (output / folder / "public.log").write_text(feedback + "\n", encoding="utf-8")
+        print(f"  tests {'PASS' if entry['passed'] else 'FAIL'} | {entry['seconds']}s | {entry['agent_status']}", flush=True)
+        report["trials"].append(entry)
+        app.save_text(output / "report.json", json.dumps(report, indent=2) + "\n")
+        return entry, draft
+
+    if pairs is None:
+        attempt(issue.name + "-" + tool, initial)
+        return
+    review = "\nReview the draft in focus.py against the original request. Fix remaining problems before submission."
+    for pair in range(1, pairs + 1):
+        prefix = f"{issue.name}-{tool}-{pair:02d}-"
+        draft_dir = prefix + "draft"
+        entry, draft = attempt(draft_dir, initial, pair=pair, condition="draft")
+        if entry["public_passed"] is None or entry["agent_status"] != "completed":
+            print(f"  Pair {pair} incomplete: the draft did not finish or could not be graded.", flush=True)
+            continue
+        observation = (output / draft_dir / "public.log").read_text(encoding="utf-8")
+        feedback = ("\nThis public example was run on your starting draft:\n" + PUBLIC_EXAMPLE
+                    + "\nObserved result (program output):\n" + observation)
+        for condition in (("control", "feedback") if pair % 2 else ("feedback", "control")):
+            attempt(prefix + condition, draft, pair=pair, condition=condition,
+                    revision=review + (feedback if condition == "feedback" else ""))
+
+
+def paired_summary(entries, pair_numbers, score="passed"):
+    completed = {(e["pair"], e["condition"]): e for e in entries if e["agent_status"] == "completed"}
+    counts = {"both": 0, "control_only": 0, "feedback_only": 0, "neither": 0, "incomplete": 0}
+    outcome = {(True, True): "both", (True, False): "control_only",
+               (False, True): "feedback_only", (False, False): "neither"}
+    for pair in pair_numbers:
+        control, feedback = (completed.get((pair, condition)) for condition in ("control", "feedback"))
+        if control is None or feedback is None:
+            counts["incomplete"] += 1
+        else:
+            counts[outcome[control[score] is True, feedback[score] is True]] += 1
+    return counts
 
 
 def main():
@@ -236,9 +317,16 @@ def main():
     parser.add_argument("--aider", default="aider", help="Path to the Aider executable.")
     parser.add_argument("--tool", choices=("localmodel", "aider"), help="Run only this client (default: both).")
     parser.add_argument("--case", choices=[issue.name for issue in ISSUES], help="Run one issue.")
+    parser.add_argument("--feedback-pairs", type=int, metavar="N",
+                        help="Compare N matched context-budget revisions with and without public test feedback (default client: localmodel).")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
+    if args.feedback_pairs is not None:
+        if args.feedback_pairs < 1 or args.case not in (None, "context-budget") or args.verify:
+            parser.error("--feedback-pairs needs a positive count and the context-budget case in inference mode.")
+        args.case = "context-budget"
+        args.tool = args.tool or "localmodel"
     issues = [i for i in ISSUES if not args.case or i.name == args.case]
     if args.timeout < 1:
         parser.error("--timeout must be positive")
@@ -276,20 +364,37 @@ def main():
               "tools": clients, "context_tokens": app.CONTEXT, "timeout_seconds": args.timeout, "trials": []}
     output.mkdir(parents=True)
     report_file = output / "report.json"
+    if args.feedback_pairs:
+        report["feedback_pairs"] = args.feedback_pairs
+        (output / "public_example.py").write_text(PUBLIC_EXAMPLE, encoding="utf-8")
     app.save_text(report_file, json.dumps(report, indent=2) + "\n")
     print(f"Results: {output.resolve()}", flush=True)
     for index, issue in enumerate(issues):
-        base, source, tests = inputs(issue)
         for tool in (reversed(clients) if index % 2 else clients):
-            print(f"{issue.name}: running {tool}", flush=True)
-            record = next((m for m in app.api("tags")["models"] if app.same_model(m, model)), {})
-            if record.get("digest") != report["digest"]:
-                raise RuntimeError("Model digest changed during comparison.")
-            entry = trial(issue, source, tests, tool, model, aider, output / (issue.name + "-" + tool), args.timeout)
-            entry.update(base_commit=base, reference_commit=issue.fix)
-            print(f"  tests {'PASS' if entry['passed'] else 'FAIL'} | {entry['seconds']}s | {entry['agent_status']}", flush=True)
-            report["trials"].append(entry)
-            app.save_text(report_file, json.dumps(report, indent=2) + "\n")
+            compare_case(issue, tool, model, aider, output, args.timeout, args.feedback_pairs, report)
+    if args.feedback_pairs:
+        entries = report["trials"]
+        counts = report["pair_outcomes"] = paired_summary(entries, range(1, args.feedback_pairs + 1))
+        failing = [e["pair"] for e in entries if e["condition"] == "draft"
+                   and e["agent_status"] == "completed" and e["public_passed"] is False]
+        recovery = report["failed_example_drafts"] = {
+            "pairs": failing, "public": paired_summary(entries, failing, "public_passed"),
+            "private": paired_summary(entries, failing)}
+        app.save_text(report_file, json.dumps(report, indent=2) + "\n")
+        complete = args.feedback_pairs - counts["incomplete"]
+        if complete:
+            for condition in ("control", "feedback"):
+                print(f"{condition}: {counts['both'] + counts[condition + '_only']}/{complete} private repairs passed")
+        print("Paired outcomes: " + ", ".join(f"{name}={count}" for name, count in counts.items()))
+        print(f"Drafts that failed the public example: {len(failing)}")
+        recovered = len(failing) - recovery["public"]["incomplete"]
+        if recovered:
+            for condition in ("control", "feedback"):
+                scores = [group["both"] + group[condition + "_only"] for group in (recovery["public"], recovery["private"])]
+                print(f"  {condition}: {scores[0]}/{recovered} passed the example, {scores[1]}/{recovered} passed private grading")
+        if counts["incomplete"]:
+            raise RuntimeError(f"Incomplete pairs: {counts['incomplete']}. See {report_file}.")
+        return
     for tool in clients:
         entries = [e for e in report["trials"] if e["tool"] == tool]
         print(f"{tool}: {sum(e['passed'] for e in entries)}/{len(entries)} patches passed")
