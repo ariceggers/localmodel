@@ -291,5 +291,110 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(parent_file.read_text(), "host")
 
 
+class BenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        if os.environ.get("LOCALMODEL_REQUIRE_SANDBOX_TEST") != "1":
+            # Scripted model replies below only execute these test fixtures. CI uses real Bubblewrap.
+            self.stack.enter_context(patch.object(app, "sandbox_prefix", return_value=[]))
+            self.stack.enter_context(patch.object(app.ShellSession, "check"))
+
+    def test_compare_models_through_cli(self):
+        def backend(endpoint, payload):
+            self.assertEqual(endpoint, "chat")
+            messages = payload["messages"]
+            prompt = messages[1]["content"]
+            step = (len(messages) - 2) // 2
+            if prompt.startswith("Run the unit tests"):
+                sequence = [
+                    {"action": "shell", "command": "python3 -m unittest -q"},
+                    {"action": "edit", "path": "packing.py", "old": "units // capacity",
+                     "new": "(units + capacity - 1) // capacity"},
+                    {"action": "shell", "command": "python3 -m unittest -q"},
+                    {"answer": "The tests passed."},
+                ]
+                reply = sequence[step]
+            elif payload["model"].endswith("second"):
+                reply = {"answer": "I would need more context."}
+            elif step == 0:
+                reply = {"action": "overview"}
+            else:
+                evidence = json.loads(messages[-1]["content"].partition("Tool result: ")[2])
+                files = {f["path"]: f["text"] for f in evidence["excerpts"]}
+                if "console.py" in files:
+                    module = next(path for path in files if path.startswith("reports_"))
+                    label = files[module].split("return ")[1].strip().strip("'")
+                    reply = {"answer": f"console.py -> {module} -> route_label -> {label}"}
+                else:
+                    active = next(path for path in files if path.startswith("profiles/active_"))
+                    value = json.loads(files[active])["batch_size"]
+                    reply = {"answer": f"{active} -> batch_size -> {value}"}
+            return {"done": True, "message": {"content": json.dumps(reply)}, "eval_count": 5}
+
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "report.json"
+            config = Path(temp) / "localmodel/model"
+            config.parent.mkdir()
+            config.write_text("hf.co/test/original")
+            real_which = app.shutil.which
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": temp}), \
+                    patch.object(app.shutil, "which", side_effect=lambda name, **kw: "/bin/ollama" if name == "ollama" else real_which(name, **kw)), \
+                    patch.object(app, "prepare", return_value={"size_vram": 4096, "digest": "mock"}), \
+                    patch.object(app, "api", side_effect=backend), \
+                    patch.object(app, "nvidia_inventory", return_value={"status": "unavailable", "devices": []}), \
+                    patch("sys.argv", ["localmodel", "bench", "-m", "test/first", "-m", "test/second",
+                                       "--runs", "1", "--output", str(dest)]):
+                app.main()
+            report = json.loads(dest.read_text())
+            self.assertEqual(config.read_text(), "hf.co/test/original")
+        first, second = report["models"]
+        self.assertEqual([first["status"], second["status"]], ["complete", "complete"])
+        self.assertEqual(first["summary"]["pass_rate"], 1)
+        self.assertEqual(second["summary"]["passed"], 1)
+        self.assertEqual(second["summary"]["graded"], 3)
+        trace, diagnosis, repair = first["trials"]
+        self.assertEqual([trace["tool_calls"], diagnosis["tool_calls"], repair["tool_calls"]], [1, 1, 3])
+        self.assertEqual([e.get("exit_code") for e in repair["trace"]], [1, None, 0])
+        self.assertIn("AssertionError", repair["trace"][0]["output_tail"])
+        self.assertEqual(repair["usage"]["eval_count"], 20)
+        self.assertGreaterEqual(repair["seconds"], 0)
+
+    def test_changing_visible_test_or_hardcoding_its_answer_fails(self):
+        for path, replacement, reason in (
+            ("test_packing.py", "pass", "Changed fixture"),
+            ("packing.py", "def boxes_needed(units, capacity): return 3", "held-out packing"),
+        ):
+            with self.subTest(path=path), patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "write", "path": path, "text": replacement}),
+                '{"answer":"Fixed."}',
+            ]):
+                trial = app.bench_trial("model", "repair-test", 1)
+                self.assertFalse(trial["passed"])
+                self.assertIn(reason, trial["reason"])
+
+    def test_failed_model_setup_keeps_results_and_continues(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", side_effect=[
+                app.LauncherError("out of VRAM"), {"size_vram": 4096}]), \
+                patch.object(app, "chat", return_value='{"answer":"unknown"}'), \
+                contextlib.redirect_stderr(io.StringIO()):
+            report = Path(temp) / "report.json"
+            with self.assertRaisesRegex(app.LauncherError, "incomplete"):
+                app.benchmark(["one", "two"], 1, report)
+            first, second = json.loads(report.read_text())["models"]
+        self.assertEqual((first["status"], first["summary"]["graded"]), ("error", 0))
+        self.assertEqual((second["status"], second["summary"]["graded"]), ("complete", 3))
+
+    def test_inventory_reports_all_cards_and_handles_missing_driver(self):
+        output = '0, RTX 3080 Ti, 12288, 555.33\n1, RTX 4090, 24576, 555.33\n'
+        with patch.object(app.subprocess, "run", return_value=app.subprocess.CompletedProcess([], 0, output)):
+            cards = app.nvidia_inventory()["devices"]
+        self.assertEqual([c["index"] for c in cards], [0, 1])
+        self.assertEqual(cards[1]["memory_mib"], 24576)
+        with patch.object(app.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(app.nvidia_inventory(), {"status": "unavailable", "devices": []})
+
+
 if __name__ == "__main__":
     unittest.main()

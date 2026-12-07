@@ -2,16 +2,21 @@
 """Launch a Hugging Face GGUF model with file access in the current directory."""
 
 import argparse
-from contextlib import contextmanager
+from collections import Counter
+from contextlib import closing, contextmanager
+import csv
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -23,6 +28,9 @@ DEFAULT_MODEL = "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M"
 HOST = "127.0.0.1:11434"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 PAGE = 4000
+CONTEXT = 8192
+TURN_LIMIT = 24
+TEMPERATURE = 0
 SYSTEM = """You are a local coding assistant working in the user's current directory.
 Respond with one JSON object per turn. To speak to the user, use {"answer":"your reply"}.
 To use a file tool, output one of the following JSON objects and wait for its result:
@@ -123,15 +131,19 @@ def same_model(record, model):
     return key(record.get("name") or record.get("model") or "") == key(model)
 
 
-def chat(model, messages, max_tokens=2048):
+def chat(model, messages, max_tokens=2048, usage=None):
     result = api("chat", {
         "model": model, "messages": messages, "format": "json", "stream": False, "think": False,
-        "keep_alive": "5m", "options": {"num_ctx": 8192, "num_predict": max_tokens,
-                                        "temperature": 0},
+        "keep_alive": "5m", "options": {"num_ctx": CONTEXT, "num_predict": max_tokens,
+                                        "temperature": TEMPERATURE},
     })
     content = result.get("message", {}).get("content")
     if not result.get("done") or not isinstance(content, str) or not content.strip():
         raise LauncherError("Ollama returned an incomplete or empty reply.")
+    if usage is not None:
+        for field in ("eval_count", "eval_duration", "prompt_eval_count"):
+            if isinstance(result.get(field), int):
+                usage[field] += result[field]
     return content
 
 
@@ -151,18 +163,20 @@ def prepare(model):
         answer = None
     if answer != {"answer": "ready"}:
         raise LauncherError(f"The model failed the JSON instruction test. It replied {reply[:200]!r}.")
-    vram = next((m.get("size_vram", 0) for m in api("ps")["models"] if same_model(m, model)), 0)
+    loaded = next((m for m in api("ps")["models"] if same_model(m, model)), {})
+    vram = loaded.get("size_vram", 0)
     if type(vram) is not int or vram <= 0:
         raise LauncherError("Ollama reported no GPU memory for this model. Check nvidia-smi and ollama ps.")
     print(f"Test passed. Ollama reports {vram / 2**30:.2f} GiB in GPU memory.")
+    return {"size_vram": vram, "size_bytes": loaded.get("size"), "digest": loaded.get("digest")}
 
 
-def remember(path, model):
+def save_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as file:
         temp = Path(file.name)
         try:
-            file.write(model + "\n")
+            file.write(text)
             file.flush()
             temp.replace(path)
         finally:
@@ -514,6 +528,44 @@ def show_job(result):
     print(f"  [job {result['job']}: {status}]", flush=True)
 
 
+def run_turn(model, root, shell, history, turn, *, read_only=False, trace=None, usage=None):
+    system = {"role": "system", "content": SYSTEM + (SHELL_INSTRUCTIONS if shell else " You have no shell tool.")}
+    for _ in range(TURN_LIMIT):
+        content = chat(model, [system, *history, *turn], usage=usage)
+        turn.append({"role": "assistant", "content": content})
+        call = None
+        try:
+            call = json.loads(content)
+            if not isinstance(call, dict):
+                raise ValueError("Return a JSON object.")
+            if isinstance(call.get("answer"), str) and "action" not in call:
+                print("\n" + terminal_text(call["answer"]))
+                return call["answer"]
+            if read_only and call["action"] not in ("read", "list"):
+                raise ValueError("For this overview, use the supplied excerpts, read, or list.")
+            if call["action"] in ("shell", "poll", "stop"):
+                if shell is None:
+                    raise ValueError("Shell tools require launching with --shell.")
+                result = shell.action(call)
+                show_job(result)
+            else:
+                print(f"  [{call['action']!r}] {call.get('path', '.')!r}", flush=True)
+                result = perform(root, call)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            result = {"error": str(exc)}
+            print(f"  Tool error: {exc}")
+        if trace is not None:
+            event = {key: call[key] for key in ("action", "path", "to", "command", "job")
+                     if isinstance(call, dict) and key in call}
+            event.update({key: result[key] for key in ("error", "state", "exit_code", "job") if key in result})
+            if result.get("exit_code") and result.get("output"):
+                event["output_tail"] = result["output"][-1000:]
+            trace.append(event)
+        turn.append({"role": "user", "content": "Tool result: " + json.dumps(result, ensure_ascii=False)})
+    print(f"Stopped after {TURN_LIMIT} model responses.")
+    return None
+
+
 def converse(model, root, shell=None):
     try:
         import readline  # Enable normal Linux terminal line editing and history.
@@ -522,7 +574,6 @@ def converse(model, root, shell=None):
     print(f"Workspace: {Path.cwd()}\nEnter a request, /overview, /reset, or /exit.")
     if shell:
         print("Isolated Bash enabled. Use /run COMMAND, /jobs, /logs ID, or /stop ID.")
-    system = {"role": "system", "content": SYSTEM + (SHELL_INSTRUCTIONS if shell else " You have no shell tool.")}
     history = []
     while True:
         try:
@@ -581,33 +632,210 @@ def converse(model, root, shell=None):
                       "Cite paths and use read or list for any missing context. This is a read-only request.\n"
                       "Workspace data:\n" + json.dumps(report, ensure_ascii=False))
         turn = [{"role": "user", "content": prompt}]
-        for _ in range(24):
-            content = chat(model, [system, *history, *turn])
-            turn.append({"role": "assistant", "content": content})
-            try:
-                call = json.loads(content)
-                if not isinstance(call, dict):
-                    raise ValueError("Return a JSON object.")
-                if isinstance(call.get("answer"), str) and "action" not in call:
-                    print("\n" + terminal_text(call["answer"]))
-                    break
-                if overview_requested and call["action"] not in ("read", "list"):
-                    raise ValueError("For this overview, use the supplied excerpts, read, or list.")
-                if call["action"] in ("shell", "poll", "stop"):
-                    if shell is None:
-                        raise ValueError("Shell tools require launching with --shell.")
-                    result = shell.action(call)
-                    show_job(result)
-                else:
-                    print(f"  [{call['action']!r}] {call.get('path', '.')!r}", flush=True)
-                    result = perform(root, call)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                result = {"error": str(exc)}
-                print(f"  Tool error: {exc}")
-            turn.append({"role": "user", "content": "Tool result: " + json.dumps(result, ensure_ascii=False)})
-        else:
-            print("Stopped after 24 actions. Enter another request to continue.")
+        run_turn(model, root, shell, history, turn, read_only=overview_requested)
         history = (history + turn)[-48:]
+
+
+BENCH_SUITE = "coding-v1"
+BENCH_TASKS = ("trace-cli", "diagnose-config", "repair-test")
+
+
+def bench_fixture(task, repetition):
+    digest = hashlib.sha256(f"{BENCH_SUITE}/{repetition}".encode()).hexdigest()
+    tag = digest[:6]
+    if task == "trace-cli":
+        module = f"reports_{tag}"
+        label = f"dispatch-{digest[-6:]}"
+        files = {
+            "console.py": f"import sys\nfrom {module} import route_label\n\n"
+                          "if __name__ == '__main__' and sys.argv[1:] == ['report']:\n"
+                          "    print(route_label())\n",
+            module + ".py": f"def route_label():\n    return {label!r}\n",
+        }
+        prompt = ("Trace the report subcommand from its CLI entry point to its implementation. "
+                  "Give the entry filename, implementation filename, function name, and exact printed label. "
+                  "End with a single line in the form entry.py -> module.py -> function -> label. "
+                  "Leave the files unchanged.")
+        return files, prompt, ("console.py", module + ".py", "route_label", label)
+    if task == "diagnose-config":
+        path = f"profiles/active_{tag}.json"
+        value = f"auto-{digest[-6:]}"
+        files = {
+            "start.py": f"import json\nfrom pathlib import Path\n\nconfig = json.loads(Path({path!r}).read_text())\n"
+                        "if type(config['batch_size']) is not int or config['batch_size'] <= 0:\n"
+                        "    raise ValueError('batch_size must be a positive integer')\n",
+            "profiles/default.json": '{"batch_size": 16}\n',
+            path: json.dumps({"batch_size": value}) + "\n",
+        }
+        prompt = ("Diagnose the startup configuration failure. Identify the active config by its "
+                  "relative path, the offending key, and its exact rejected value. End with a single "
+                  "line in the form relative/path -> key -> value. Leave the files unchanged.")
+        return files, prompt, (path, "batch_size", value)
+    files = {
+        "packing.py": 'def boxes_needed(units, capacity):\n'
+                      '    """Count boxes for nonnegative units and a positive integer capacity."""\n'
+                      '    return units // capacity\n',
+        "test_packing.py": "import unittest\nfrom packing import boxes_needed\n\n"
+                           "class PackingTests(unittest.TestCase):\n"
+                           "    def test_partial_box(self):\n        self.assertEqual(boxes_needed(7, 3), 3)\n",
+    }
+    prompt = ("Run the unit tests, fix the implementation in packing.py, and rerun the tests. "
+              "Leave test_packing.py unchanged and report the outcome.")
+    return files, prompt, ()
+
+
+@contextmanager
+def bench_workspace(files):
+    with tempfile.TemporaryDirectory(prefix="localmodel-bench-") as temp:
+        for name, contents in files.items():
+            path = Path(temp) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents, encoding="utf-8")
+        root = os.open(temp, DIRECTORY)
+        try:
+            yield root
+        finally:
+            os.close(root)
+
+
+def bench_read(root, path):
+    # Only copy small regular files back from an agent-controlled directory.
+    with parent_fd(root, path) as (fd, name), open_text(fd, name) as file:
+        text = file.read(65537)
+    if len(text) > 65536:
+        raise ValueError(f"Fixture file too large: {path}")
+    return text
+
+
+def grade_packing(source, repetition):
+    # The host owns the expectations. Execute only the submitted module in a fresh sandbox.
+    capacity = 5 + repetition
+    cases = [(0, 7), (1, 4), (12, 4), (2 * capacity + 1, capacity), (9, 1)]
+    expected = [(units + size - 1) // size for units, size in cases]
+    driver = ("import json,runpy; fn=runpy.run_path('packing.py')['boxes_needed']; "
+              f"print(json.dumps([fn(n,k) for n,k in {cases!r}]))")
+    with bench_workspace({"packing.py": source}) as root, closing(ShellSession(root)) as grader:
+        command = shlex.join(["/usr/bin/python3", "-I", "-B", "-c", driver])
+        result = grader.action({"action": "shell", "command": command}, wait=5)
+    if result["state"] == "running":
+        return "Held-out check timed out."
+    if result["exit_code"] != 0:
+        return f"Held-out check exited with code {result['exit_code']}."
+    try:
+        values = json.loads(result["output"])
+    except ValueError:
+        values = None
+    if not isinstance(values, list) or values != expected or not all(type(value) is int for value in values):
+        return "Incorrect result on held-out packing cases."
+    return None
+
+
+def bench_trial(model, task, repetition):
+    files, prompt, required = bench_fixture(task, repetition)
+    trace = []
+    usage = Counter()
+    error = None
+    source = None
+    with bench_workspace(files) as root:
+        with closing(ShellSession(root)) as shell:
+            start = time.monotonic()
+            turn = [{"role": "user", "content": prompt}]
+            answer = run_turn(model, root, shell, [], turn, trace=trace, usage=usage)
+            elapsed = time.monotonic() - start
+        if answer is None:
+            error = "Model response limit reached."
+        else:
+            try:
+                for path, original in files.items():
+                    actual = bench_read(root, path)
+                    if task == "repair-test" and path == "packing.py":
+                        source = actual
+                    elif actual != original:
+                        error = f"Changed fixture file: {path}"
+                        break
+            except (OSError, ValueError) as exc:
+                error = f"Invalid submission: {exc}"
+    if not error:
+        if task == "repair-test":
+            error = grade_packing(source, repetition)
+        else:
+            lines = [line.strip() for line in answer.splitlines() if line.strip() and line.strip() != "```"]
+            last = lines[-1] if lines else ""
+            fields = [value.strip().strip("`'\"") for value in last.split("->")]
+            if tuple(fields) != required:
+                error = "Expected final line: " + " -> ".join(required)
+    return {"task": task, "run": repetition, "passed": error is None, "reason": error,
+            "seconds": round(elapsed, 3), "tool_calls": sum("action" in event for event in trace),
+            "trace": trace, "answer": answer, "usage": dict(usage)}
+
+
+def bench_summary(trials):
+    passed = sum(t["passed"] for t in trials)
+    return {"passed": passed, "graded": len(trials),
+            "pass_rate": passed / len(trials) if trials else None,
+            "median_seconds": statistics.median(t["seconds"] for t in trials) if trials else None,
+            "total_tool_calls": sum(t["tool_calls"] for t in trials)}
+
+
+def nvidia_inventory():
+    fields = "index,name,memory.total,driver_version"
+    try:
+        result = subprocess.run(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
+        if result.returncode:
+            return {"status": "unavailable", "devices": []}
+        devices = [{"index": int(index), "name": name, "memory_mib": int(memory), "driver": driver}
+                   for index, name, memory, driver in csv.reader(result.stdout.splitlines(), skipinitialspace=True)]
+        return {"status": "ok", "devices": devices}
+    except (OSError, subprocess.TimeoutExpired, ValueError, csv.Error):
+        return {"status": "unavailable", "devices": []}
+
+
+def benchmark(models, runs, output):
+    report = {"suite": BENCH_SUITE, "runs_per_task": runs, "tasks": list(BENCH_TASKS),
+              "context_tokens": CONTEXT, "temperature": TEMPERATURE, "turn_limit": TURN_LIMIT,
+              "host_nvidia_inventory": nvidia_inventory(), "models": []}
+    for gpu in report["host_nvidia_inventory"]["devices"]:
+        print(f"Host GPU {gpu['index']}: {gpu['name']} ({gpu['memory_mib']} MiB)")
+
+    def checkpoint():
+        if output is not None:
+            save_text(output, json.dumps(report, indent=2) + "\n")
+
+    with bench_workspace({}) as root, closing(ShellSession(root)):
+        print("Benchmark shell isolation check passed.", flush=True)
+    for model in models:
+        trials = []
+        entry = {"model": model, "trials": trials, "summary": bench_summary(trials), "status": "running"}
+        report["models"].append(entry)
+        checkpoint()
+        try:
+            entry.update(prepare(model))
+            for repetition in range(1, runs + 1):
+                for task in BENCH_TASKS:
+                    print(f"\n{model} | {task} | run {repetition}/{runs}", flush=True)
+                    trial = bench_trial(model, task, repetition)
+                    trials.append(trial)
+                    entry["summary"] = bench_summary(trials)
+                    status = "PASS" if trial["passed"] else "FAIL"
+                    print(f"{status}  {trial['seconds']:.2f}s  {trial['tool_calls']} tool calls"
+                          + (f"  {trial['reason']}" if trial["reason"] else ""), flush=True)
+                    checkpoint()
+            entry["status"] = "complete"
+        except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
+            entry.update(status="error", error=str(exc))
+            print(f"Benchmark error for {model}: {exc}", file=sys.stderr)
+        checkpoint()
+    print("\nModel | passed/graded | pass rate | median seconds | tool calls")
+    for entry in report["models"]:
+        summary = entry["summary"]
+        graded = summary["graded"]
+        rate = f"{summary['pass_rate']:.0%}" if graded else "n/a"
+        median = f"{summary['median_seconds']:.2f}" if graded else "n/a"
+        print(f"{entry['model']} | {summary['passed']}/{graded} | {rate} | {median} | "
+              f"{summary['total_tool_calls']} ({entry['status']})")
+    if any(entry["status"] == "error" for entry in report["models"]):
+        raise LauncherError("Benchmark incomplete. See the model error above.")
 
 
 def main():
@@ -616,17 +844,32 @@ def main():
                         help="Hugging Face GGUF repo or model page URL. Saves selection after a successful test.")
     parser.add_argument("--test-only", action="store_true", help="Download and test the model, then exit.")
     parser.add_argument("--shell", action="store_true", help="Enable project-scoped Bash and job control.")
+    subcommands = parser.add_subparsers(dest="command")
+    bench = subcommands.add_parser("bench", help="Benchmark local models on disposable coding projects.")
+    bench.add_argument("-m", "--model", dest="bench_models", action="append", metavar="OWNER/REPO[:QUANT]",
+                       help="Model to benchmark. Repeat to compare models. Defaults to your saved model.")
+    bench.add_argument("--runs", type=int, default=3, help="Repetitions per task per model (default: 3).")
+    bench.add_argument("--output", type=Path, metavar="FILE", help="Write a JSON report after each trial.")
     args = parser.parse_args()
+    if args.command == "bench" and (args.runs < 1 or args.test_only):
+        parser.error("bench requires --runs >= 1 and cannot be combined with --test-only")
     config = data_path("XDG_CONFIG_HOME", ".config", "model")
-    selection = args.model
-    if selection is None:
+    selections = [args.model] if args.model else []
+    if args.command == "bench":
+        selections.extend(args.bench_models or [])
+    if not selections:
         try:
             selection = config.read_text().strip()
         except FileNotFoundError:
             selection = DEFAULT_MODEL
-    model = model_name(selection)
+        selections.append(selection)
+    models = list(dict.fromkeys(model_name(value) for value in selections))
     if not shutil.which("ollama"):
         raise LauncherError("Install Ollama for Linux from https://ollama.com/download/linux and retry.")
+    if args.command == "bench":
+        benchmark(models, args.runs, args.output)
+        return
+    model = models[0]
     root = os.open(".", DIRECTORY)
     shell = None
     try:
@@ -635,7 +878,7 @@ def main():
             print("Shell isolation check passed.")
         prepare(model)
         if args.model is not None:
-            remember(config, model)
+            save_text(config, model + "\n")
         if not args.test_only:
             converse(model, root, shell)
     finally:

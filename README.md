@@ -41,6 +41,22 @@ The first run defaults to Llama 3.1 8B Instruct, Q4_K_M. The launcher connects t
 
 A passing check means the model returned the expected JSON reply and Ollama reported a positive VRAM allocation for that model. Partial GPU offload passes. Use `ollama list` to see cached models and `ollama ps` to see which model is loaded and its CPU/GPU split.
 
+## Benchmark models
+
+`localmodel bench` runs three tasks in disposable projects with isolated Bash. It requires the same Bubblewrap setup as `--shell`. By default it uses the saved model and runs each task three times. Repeat `-m` to compare models and use `--output` to save a JSON report. Benchmark selections do not change your chat default.
+
+```bash
+localmodel bench --runs 1 --output bench.json
+localmodel bench -m bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M \
+  -m bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M --output comparison.json
+```
+
+The first two tasks trace a CLI call and diagnose an invalid configuration. Their graders check a requested final line against the fixture and verify the original files. The repair task leaves the visible test intact and grades the submitted implementation against additional inputs in a fresh sandbox. Each model gets the same fixture for a given repetition, a fresh conversation per task, an 8,192-token context, and temperature zero.
+
+The report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when Ollama supplies them. Timing excludes model preparation and grading. Results are checkpointed after each trial. A model setup or service error marks the comparison incomplete and exits nonzero. A completed benchmark can have failing tasks.
+
+On multi-GPU hosts, Ollama chooses model placement. The report lists the NVIDIA devices visible to `nvidia-smi` and separately records the model's aggregate `size_vram` in bytes from Ollama. A listed card may be idle. The benchmark also works when the NVIDIA inventory is unavailable. [Ollama multi-GPU scheduling](https://docs.ollama.com/faq#how-does-ollama-load-models-on-multiple-gpus)
+
 ## Working in a project
 
 The assistant can list, read, write, edit, rename, and delete files under the launch directory. File tools operate as the calling user and do not follow symlinks.
