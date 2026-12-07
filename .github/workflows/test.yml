@@ -15,6 +15,17 @@ jobs:
           sudo apt-get install -y bubblewrap ripgrep
       - name: Run tests including the live namespace check
         run: sudo env LOCALMODEL_REQUIRE_SANDBOX_TEST=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Start a fresh managed Ollama installation
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
+          XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
+          XDG_CONFIG_HOME: ${{ runner.temp }}/localmodel-config
+        run: |
+          printf '%s\n' /models /exit | ./localmodel
+          test -x "$XDG_DATA_HOME/localmodel/ollama/v0.40.18/amd64/bin/ollama"
+          curl --fail --silent http://127.0.0.1:11434/api/version | python3 -c 'import json, sys; assert json.load(sys.stdin)["version"] == "0.40.18"'
+          printf '%s\n' '/backend http://127.0.0.1:11434/v1' /models /exit | ./localmodel | grep -F 'No models available'
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

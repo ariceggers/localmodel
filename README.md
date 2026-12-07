@@ -1,34 +1,24 @@
 # localmodel
 
-A Linux coding-agent harness for local models. Ollama loads the model and runs inference. `localmodel` selects and tests a Hugging Face GGUF, gives the model tools for one project directory, and sends file contents, command output, and exit codes back to the model. The launcher uses the Python standard library.
+A Linux terminal coding harness for local models. Launch it in a project directory to inspect files, edit code, and optionally run isolated Bash jobs. Use the managed Ollama backend or connect an existing OpenAI-compatible model server.
 
 ## Requirements
 
-**Install Ollama before your first chat.** Ollama downloads the model and runs inference. The launcher can start an installed Ollama server on `127.0.0.1:11434`. You can install and update the launcher, print its version, or list saved sessions before setting up Ollama.
-
 | For | Requirements |
 | --- | --- |
-| Launcher | Linux or a Linux distribution inside WSL2, Python 3.9+ on `PATH`, and a writable home directory. The launcher uses only the Python standard library. |
-| Installation below | Git to clone the repo, curl and zstd for Ollama's Linux installer, and internet access to download the software. |
-| Chat, model tests, and benchmarks | The Linux `ollama` command on `PATH`, local access to port 11434, and a GPU with a driver supported by Ollama. The launcher checks for a positive GPU memory allocation. Partial GPU offload passes. CPU-only inference fails this check. [Ollama hardware support](https://docs.ollama.com/gpu) |
-| Model storage and memory | Free disk space for the selected GGUF and enough combined GPU and system memory to load it with an 8,192-token context. The example 7B download is 4.68 GB. Runtime memory depends on the model and quantization. Internet access is needed for the first download of each model. Cached models can run offline. [Example model sizes](https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF) |
-| Optional `--shell` and `bench` | Bash at `/bin/bash`, Python at `/usr/bin/python3`, Bubblewrap (`bwrap` with `--disable-userns`), and permission to create Linux namespaces. Install the build tools your project needs to run. Ripgrep is optional. |
+| Launcher | Linux or a Linux distribution inside WSL2, Python 3.9+ on `PATH`, and a writable home directory. The launcher uses the Python standard library. The install below uses Git and internet access. |
+| Default Ollama backend | A supported GPU and driver, disk space for the runtime and model, and local access to port 11434. Partial GPU offload passes the readiness check. The launcher reuses an existing service or installation. On Linux x86_64 and arm64 it can install Ollama for the current user automatically. Initial setup needs tar and either zstd or Ubuntu/Debian’s apt-helper. [Ollama hardware support](https://docs.ollama.com/gpu) |
+| Existing compatible server | Start the application's OpenAI-compatible HTTP server, make a chat model available, and select its API base in localmodel. Configure hardware and context length in the server. |
+| Models | Allow disk space for the selected weights and enough GPU/system memory for inference. The example 7B download is 4.68 GB. The default Ollama context is 8,192 tokens. Use at least that context length with compatible servers. Cached runtimes and models work offline. [Example model sizes](https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF) |
+| Optional shell and benchmarks | Bash at `/bin/bash`, Python at `/usr/bin/python3`, Bubblewrap with `--disable-userns`, and permission to create Linux namespaces. Install the build tools your project needs. Ripgrep is optional. |
 
 ## Install
 
-On Ubuntu 24.04, including Ubuntu inside WSL2, run the following in the Linux terminal. For NVIDIA on WSL2, install the compatible GPU driver on Windows first. On native Linux, install the driver for your distribution. NVIDIA users can check that the card is visible with `nvidia-smi` in the Linux terminal. [WSL GPU setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl) · [Ollama Linux setup](https://docs.ollama.com/linux)
+On Ubuntu 24.04, including Ubuntu inside WSL2, run the following in the Linux terminal. For NVIDIA on WSL2, install the GPU driver on Windows first. On native Linux, install the driver for your distribution. Check NVIDIA visibility from Linux with `nvidia-smi`. [WSL GPU setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl)
 
 ```bash
 sudo apt update
-sudo apt install python3 git curl ca-certificates zstd
-python3 --version
-curl -fsSL https://ollama.com/install.sh | sh
-ollama --version
-```
-
-Install the launcher as the user who will run it.
-
-```bash
+sudo apt install python3 git ca-certificates
 git clone https://github.com/ariceggers/localmodel.git
 cd localmodel
 ./localmodel update
@@ -38,33 +28,57 @@ localmodel --version
 
 If your login shell does not already include `~/.local/bin`, add the export to `~/.bashrc`.
 
-## Download, test, run
+## Start in a project
 
-Run these commands from the project directory the assistant should use.
+Open a terminal in the project you want to work on and run `localmodel`. A prompt opens immediately. Enter a request to use the default model, or type commands at `you>`.
 
-```bash
-# Download this quantization and test it without opening chat.
-localmodel --model bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M --test-only
-
-# Open chat with the last model that passed.
-localmodel
-
-# Switch models, test, and open chat in one command.
-localmodel -m bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M
+```text
+/help
+/model bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M
+/overview
+/trace
 ```
 
-| Flag | Effect |
+`/model ID` downloads missing Ollama weights, tests the model, and saves a successful selection. Bare `/model` shows the current selection. On a fresh install the default is Llama 3.1 8B Instruct, Q4_K_M. Ollama accepts Hugging Face GGUF repos as `OWNER/REPO[:QUANT]`, model page URLs, and Ollama library models as `ollama:NAME[:TAG]`. [Hugging Face GGUF support](https://huggingface.co/docs/hub/ollama)
+
+| Command at `you>` | Effect |
 | --- | --- |
-| `-m`, `--model OWNER/REPO[:QUANT]` | Select an Ollama-compatible Hugging Face GGUF repo. A model page URL also works. A successful check saves the selection. |
-| `--test-only` | Run the startup checks and exit. Combine with `--shell` to check shell isolation as well. |
-| `--shell` | Enable isolated Bash jobs in addition to the file tools. |
-| `--resume [ID]` | Reopen the latest session for the current directory, or select a session by ID. |
-| `--sessions` | List saved sessions in the current directory, newest first. Works offline. |
-| `-h`, `--help` | Print usage. |
+| `/backend`, `/backend NAME_OR_URL` | Show or select the inference backend. |
+| `/models`, `/model ID`, `/test` | List available models, select one, or rerun its readiness check. |
+| `/sessions`, `/resume [ID]` | List and restore project sessions. |
+| `/shell on`, `/shell off` | Start isolated Bash or stop its jobs and disable it. |
+| `/bench [RUNS] [REPORT]` | Benchmark the selected model in disposable projects. |
+| `/version`, `/update [VERSION]` | Print the launcher version or install a release. Restart after updating. |
+| `/help`, `/exit` | List commands or leave the launcher. |
 
-The first run defaults to Llama 3.1 8B Instruct, Q4_K_M. Choose a quantization listed on the model's **Files and versions** tab. The launcher pulls a missing model automatically. [Hugging Face GGUF support](https://huggingface.co/docs/hub/ollama)
+The CLI also accepts `-m/--model`, `--test-only`, `--shell`, `--sessions`, `--resume [ID]`, and `--version` for scripts. `localmodel --help` lists the full syntax.
 
-A passing check means the model returned the expected JSON reply and Ollama reported a positive VRAM allocation for that model. Partial GPU offload passes. Use `ollama list` to see cached models and `ollama ps` to see which model is loaded and its CPU/GPU split.
+## Inference backends
+
+**Ollama (default).** On first model use, localmodel checks for the server on `127.0.0.1:11434`. If necessary, it starts Ollama from your PATH or installs the pinned official Linux runtime under `${XDG_DATA_HOME:-~/.local/share}/localmodel/ollama/`. Managed installation checks the archive's SHA-256 and needs no sudo, service registration, or interactive installer. Allow space for the compressed archive and extracted libraries. Ollama continues to own the model cache, including any `OLLAMA_MODELS` setting on its server. The readiness check verifies a JSON reply and positive GPU memory allocation. [Upstream runtime release](https://github.com/ollama/ollama/releases/tag/v0.40.18)
+
+**Existing model servers.** Select a preset or enter the server’s API base. The launcher uses `GET /models` and `POST /chat/completions` under that base. Models must accept chat messages and return the requested JSON. The server manages downloads, model loading, and GPU placement. Verify GPU offload in that application. [LM Studio](https://lmstudio.ai/docs/developer/openai-compat) · [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) · [vLLM](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/)
+
+| Command | API base |
+| --- | --- |
+| `/backend lmstudio` | `http://127.0.0.1:1234/v1` |
+| `/backend llamacpp` | `http://127.0.0.1:8080/v1` |
+| `/backend vllm` | `http://127.0.0.1:8000/v1` |
+| `/backend http://localhost:9000/v1` | Custom server base |
+| `/backend ollama` | Native Ollama API |
+
+After switching, type `/models` and copy the exact server model ID into `/model ID`. With a single advertised model, an ordinary request selects it automatically. Set `LOCALMODEL_API_KEY` in your terminal if your compatible server requires a bearer token. The selected endpoint receives the conversation, file excerpts, and tool results. A resumed session restores its recorded backend and model.
+
+## Storage
+
+| Data | Default location |
+| --- | --- |
+| Launcher | `~/.local/bin/localmodel` |
+| Selected model and backend | `${XDG_CONFIG_HOME:-~/.config}/localmodel/` |
+| Managed Ollama runtime | `${XDG_DATA_HOME:-~/.local/share}/localmodel/ollama/` |
+| Model weights | The active server's model cache. A user-started Ollama defaults to `~/.ollama/models/`. An existing service uses its own account and `OLLAMA_MODELS` setting. |
+| Sessions and managed server log | `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/` and `ollama.log` under the same `localmodel/` directory |
+| Project changes | The directory where you ran `localmodel`. Starting in a second project reuses the model cache and opens that project's session list. |
 
 ## Update or reinstall
 
@@ -90,9 +104,9 @@ localmodel bench -m bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M 
   -m bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M --output comparison.json
 ```
 
-The first two tasks trace a CLI call and diagnose an invalid configuration. Their graders check a requested final line against the fixture and verify the original files. To pass the repair task, the submitted implementation must pass the original unit test and the held-out cases in separate clean sandboxes. Reports with `grader_version: 2` apply both checks. Each model gets the same fixture for a given repetition, a fresh conversation per task, an 8,192-token context, and temperature zero.
+The first two tasks trace a CLI call and diagnose an invalid configuration. Their graders check a requested final line against the fixture and verify the original files. To pass the repair task, the submitted implementation must pass the original unit test and the held-out cases in separate clean sandboxes. Reports with `grader_version: 2` apply both checks. Each model gets the same fixture for a given repetition, a fresh conversation per task, and temperature zero. Ollama uses an 8,192-token context. Set the matching context length yourself on compatible servers.
 
-The report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when Ollama supplies them. Timing excludes model preparation and grading. Results are checkpointed after each trial. A model setup or service error marks the comparison incomplete and exits nonzero. A completed benchmark can have failing tasks.
+The report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when the selected server supplies them. Timing excludes model preparation and grading. Results are checkpointed after each trial. A model setup or service error marks the comparison incomplete and exits nonzero. A completed benchmark can have failing tasks.
 
 On multi-GPU hosts, Ollama chooses model placement. The report lists the NVIDIA devices visible to `nvidia-smi` and separately records the model's aggregate `size_vram` in bytes from Ollama. A listed card may be idle. The benchmark also works when the NVIDIA inventory is unavailable. [Ollama multi-GPU scheduling](https://docs.ollama.com/faq#how-does-ollama-load-models-on-multiple-gpus)
 
@@ -102,7 +116,7 @@ The assistant can list, search, read, write, edit, rename, and delete files unde
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. The terminal shows which files it opened.
 - `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.
-- `/trace` shows what happened during the last model request. It lists tool calls in order, file reads, search hits, shell exit codes, and any compaction or shortened messages. Token counts and generation time sum the values Ollama reports across the request, including summarization. The launcher saves the trace when the request ends. Use `/trace` after `--resume` to see it again. Both inspection commands run locally and stay out of the model's conversation.
+- `/trace` shows what happened during the last model request. It lists tool calls in order, file reads, search hits, shell exit codes, and any compaction or shortened messages. Token counts and generation time sum the values the inference server reports across the request, including summarization. The launcher saves the trace when the request ends. Use `/trace` after `--resume` to see it again. Both inspection commands run locally and stay out of the model's conversation.
 - `/compact` summarizes earlier messages and keeps recent messages in context. Compaction also runs automatically during long tasks.
 - `/reset` clears the active context. The local transcript retains earlier turns. `/exit` ends the session.
 
@@ -120,7 +134,7 @@ The model can search without `--shell`. It supplies a case-sensitive literal and
 For an ordinary chat turn, the launcher sends your input as a user message. Its instructions go in a separate system message before the conversation history. When the model calls a tool, the launcher sends the result back in a follow-up message. The chat instructions live in two strings in the [launcher source](./localmodel).
 
 - `SYSTEM` tells the model how to inspect files, request tools with JSON, and return a final answer.
-- `SHELL_INSTRUCTIONS` adds the Bash, poll, and stop actions when you launch with `--shell`. In file-only mode the launcher adds the sentence `You have no shell tool.`
+- `SHELL_INSTRUCTIONS` adds the Bash, poll, and stop actions when you enable Bash with `/shell on` or `--shell`. In file-only mode the launcher adds the sentence `You have no shell tool.`
 
 At `you>`, enter `/prompt` to see the exact system message for this session. To inspect both source strings from your terminal, run this command.
 
@@ -134,7 +148,7 @@ To edit the installed prompt, open Nano directly at the base instructions.
 nano '+/SYSTEM = """' "$(command -v localmodel)"
 ```
 
-Edit the prose inside the triple quotes. The shell instructions are directly below. Keep the JSON action names, fields, and `{"answer":"..."}` format so the launcher can process replies. Save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**. Restart `localmodel` in your project to load the edit. The launcher enforces workspace access and the `--shell` flag in Python.
+Edit the prose inside the triple quotes. The shell instructions are directly below. Keep the JSON action names, fields, and `{"answer":"..."}` format so the launcher can process replies. Save with **Ctrl+O**, **Enter**, then exit with **Ctrl+X**. Restart `localmodel` in your project to load the edit. The launcher enforces workspace access and the shell setting in Python.
 
 Reinstalling overwrites the installed copy. To keep an edit in your checkout, run these commands from the cloned repository.
 
@@ -147,7 +161,7 @@ Other model inputs depend on the command. `/overview` sends a generated user req
 
 ## Resume a session
 
-Run these commands in the same project directory. Bare `localmodel` starts a new session.
+Run these commands in the same project directory. Bare `localmodel` opens the prompt. A new transcript starts with the first request that needs it. Use `/resume` to reopen a saved session before chatting.
 
 ```bash
 localmodel --sessions
@@ -155,7 +169,7 @@ localmodel --resume
 localmodel --resume --shell
 ```
 
-Resume loads the saved model by default. Pass `-m OWNER/REPO:QUANT` to switch models while keeping the conversation. The launcher waits for a new request. Shell jobs end with the old process, and recorded commands are never replayed.
+Resume selects the saved backend and model by default. Pass `-m OWNER/REPO:QUANT` to switch models while keeping the conversation. The launcher waits for a new request. Shell jobs end with the old process, and recorded commands are never replayed.
 
 Each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private JSONL file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. Files are grouped by the project's absolute path. They contain plaintext project excerpts and command output. One terminal can write a given session at a time.
 
@@ -188,7 +202,7 @@ Commands return combined stdout and stderr, a job ID, and an exit code on comple
 python3 -m unittest discover -s tests -v
 ```
 
-The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI uses scripted model replies and requires real Bubblewrap isolation. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
+The tests cover file tools, model selection, Bash jobs, session recovery, compaction, and grading. CI exercises the compatible HTTP API with scripted replies and runs real Bubblewrap isolation. Pull requests and releases also start a fresh managed Ollama installation and check model discovery through both APIs. Use `localmodel bench` for measurements on actual model weights. Set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
 
 ## Cut a release
 

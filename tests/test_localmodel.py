@@ -90,6 +90,114 @@ class UpdateTests(unittest.TestCase):
         fetch.assert_not_called()
 
 
+class BackendTests(unittest.TestCase):
+    def test_cli_chat_with_http_server(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+
+        requests = []
+        answers = iter([{"answer": "ready"}, {"action": "read", "path": "spec.txt"},
+                        {"answer": "The value is cobalt."}])
+
+        class Handler(BaseHTTPRequestHandler):
+            def reply(self, body):
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                requests.append((self.path, None))
+                self.reply({"data": [{"id": "test-model"}]})
+
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, data))
+                self.reply({"choices": [{"message": {"role": "assistant", "content": json.dumps(next(answers))}}]})
+
+            def log_message(self, *args):
+                pass
+
+        try:
+            httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        except PermissionError as exc:
+            self.skipTest(str(exc))
+        with httpd, tempfile.TemporaryDirectory() as workspace:
+            thread = Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                (Path(workspace) / "spec.txt").write_text("cobalt")
+                base = f"http://127.0.0.1:{httpd.server_port}/v1"
+                prompts = f"/backend {base}\n/models\n/model test-model\nRead spec.txt\n/trace\n/exit\n"
+                result = app.subprocess.run([str(script)], cwd=workspace, input=prompts, text=True,
+                                            timeout=15, capture_output=True, check=True,
+                                            env={**os.environ, "XDG_CONFIG_HOME": workspace, "XDG_STATE_HOME": workspace})
+            finally:
+                httpd.shutdown()
+                thread.join()
+        self.assertEqual([path for path, _ in requests], ["/v1/models"] + ["/v1/chat/completions"] * 3)
+        self.assertIn("cobalt", requests[-1][1]["messages"][-1]["content"])
+        self.assertIn("The value is cobalt.", result.stdout)
+        self.assertIn("read path='spec.txt'", result.stdout)
+
+    def test_private_runtime_install_and_retry_after_corrupt_download(self):
+        import tarfile
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            entry = tarfile.TarInfo("bin/ollama")
+            data = b"#!/bin/sh\nexit 0\n"
+            entry.size, entry.mode = len(data), 0o755
+            tar.addfile(entry, io.BytesIO(data))
+        payload = archive.getvalue()
+        real_which = app.shutil.which
+        def which(name, **kwargs):
+            if name == "ollama":
+                return None
+            if name == "zstd":
+                return "/fixture/zstd"
+            return real_which(name, **kwargs)
+        unpack = app.unpack_runtime
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"XDG_DATA_HOME": folder}), \
+                patch.object(app.platform, "machine", return_value="aarch64"), patch.object(app.shutil, "which", which), \
+                patch.dict(app.OLLAMA_ARCHIVES, {"arm64": app.hashlib.sha256(payload).hexdigest()}), \
+                patch.object(app, "unpack_runtime", side_effect=lambda a, p, _: unpack(a, p, ["cat"])), \
+                patch.object(app, "urlopen", side_effect=[io.BytesIO(b"incomplete"), io.BytesIO(payload)]) as fetch, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(app.ollama_binary(install=False))
+            with self.assertRaisesRegex(app.LauncherError, "checksum"):
+                app.ollama_binary()
+            self.assertIsNone(app.ollama_binary(install=False))
+            path = Path(app.ollama_binary())
+            self.assertEqual(path.read_bytes(), data)
+            self.assertTrue(os.access(path, os.X_OK))
+            self.assertEqual(app.ollama_binary(), str(path))
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_http_wire_format_and_key_scope(self):
+        with patch.object(app.http.client, "HTTPConnection") as connection, \
+                patch.dict(os.environ, {"LOCALMODEL_API_KEY": "test-key"}):
+            client = connection.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"choices":[{"message":{"content":"hello"}}]}'
+            model = app.ServerModel(app.server_url("http://localhost:4444"), "local model")
+            self.assertEqual(app.chat(model, [{"role": "user", "content": "hey"}]), "hello")
+            method, path, data, headers = client.request.call_args.args
+            self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
+            self.assertEqual(json.loads(data)["model"], "local model")
+            self.assertEqual(headers["Authorization"], "Bearer test-key")
+            response.read.return_value = b'{"version":"ok"}'
+            app.api("version")
+            self.assertNotIn("Authorization", client.request.call_args.args[3])
+        for alias, url in app.BACKENDS.items():
+            self.assertEqual(app.server_url(alias), url)
+        for bad in ("unrecognized", "https://user:pass@localhost/v1", "ftp://test", "http://server:bad"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                app.server_url(bad)
+
+
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -353,13 +461,12 @@ class LaunchTests(unittest.TestCase):
 
     def test_failed_request_keeps_partial_trace_on_resume(self):
         with self.assertRaisesRegex(app.LauncherError, "disconnected"), \
-                patch("builtins.input", return_value="Inspect the directory"), \
                 patch.object(app, "chat", side_effect=['{"action":"list","path":"."}', app.LauncherError("disconnected")]), \
                 app.session() as memory:
             memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
             root = os.open(".", app.DIRECTORY)
             self.addCleanup(os.close, root)
-            app.converse(self.model, root, None, memory)
+            app.workspace_request(self.model, root, None, memory, "Inspect the directory")
         with app.session("latest") as memory:
             self.assertEqual(memory.last_trace["events"], [{"action": "list", "path": "."}])
             self.assertEqual(memory.last_trace["outcome"], "failed: disconnected")
@@ -411,6 +518,67 @@ class LaunchTests(unittest.TestCase):
         with patch.object(app.shutil, "which", return_value=None):
             self.launch("--sessions")
         self.assertFalse(self.messages)
+
+    def test_slash_startup_is_offline_and_does_not_create_empty_sessions(self):
+        with patch.object(app, "connect") as connect, patch.object(app, "prepare") as prepare:
+            self.launch(prompts=["/help", "/version", "/sessions", "/model", "/prompt", "/trace", "/exit"])
+        connect.assert_not_called()
+        prepare.assert_not_called()
+        self.assertFalse(app.session_paths(app.sessions_dir()))
+
+    def test_slash_model_shell_and_resume(self):
+        self.replies = iter([{"answer": "first"}, {"answer": "second"}])
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):
+            self.launch(prompts=["/shell on", "/model " + self.model, "first request", "/shell off", "/exit"])
+            self.launch(prompts=["/sessions", "/resume", "continue", "/exit"])
+        self.assertEqual(self.config.read_text().strip(), self.model)
+        first_chat = next(messages for messages in self.messages if messages[-1]["content"] == "first request")
+        self.assertIn(app.SHELL_INSTRUCTIONS, first_chat[0]["content"])
+        self.assertIn("first request", str(self.messages[-1]))
+        self.assertIn("no shell tool", self.messages[-1][0]["content"])
+        self.assertEqual(len(app.session_paths(app.sessions_dir())), 1)
+
+    def test_compatible_server_tools_compaction_and_session_restore(self):
+        calls = []
+        replies = iter(['{"action":"list","path":"."}', '{"answer":"done"}', '{"answer":"notes"}', '{"answer":"again"}'])
+        def server(endpoint, payload=None, *, base):
+            self.assertEqual(base, app.BACKENDS["lmstudio"])
+            if endpoint == "models":
+                return {"data": [{"id": "My Local Model"}]}
+            self.assertEqual(endpoint, "chat/completions")
+            self.assertEqual(payload["model"], "My Local Model")
+            calls.append(payload["messages"])
+            text = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+            return {"choices": [{"message": {"content": text}}], "usage": {"completion_tokens": 7}}
+        with patch.object(app, "api", side_effect=server), patch.object(app, "ollama_binary") as binary:
+            self.launch(prompts=["/backend lmstudio", "/models", "inspect", "/compact", "/backend ollama", "/exit"])
+            self.launch(prompts=["/resume", "continue", "/exit"])
+        binary.assert_not_called()
+        self.assertIn("Tool result:", str(calls[2]))
+        self.assertIn("notes", str(calls[-1]))
+        with app.session("latest") as memory:
+            self.assertEqual((memory.backend, memory.model), (app.BACKENDS["lmstudio"], "My Local Model"))
+            self.assertEqual(memory.last_trace["usage"]["eval_count"], 7)
+
+    def test_offline_backend_error_can_be_corrected_in_chat(self):
+        with patch.object(app, "api", side_effect=app.LauncherError("server offline")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch(prompts=["/backend llamacpp", "/test", "/backend ollama", "/version", "/exit"])
+        self.assertIn("server offline", out.getvalue())
+        self.assertIn("Backend: ollama", out.getvalue())
+
+    def test_existing_service_can_pull_without_a_local_binary(self):
+        calls = []
+        def server(endpoint, payload=None, timeout=None):
+            calls.append(endpoint)
+            if endpoint == "pull":
+                self.cached = True
+                return {"status": "success"}
+            return self.api(endpoint, payload, timeout)
+        with patch.object(app, "api", side_effect=server), patch.object(app, "ollama_binary", return_value=None):
+            self.launch("--test-only", "-m", self.model)
+        self.assertIn("pull", calls)
+        self.pull.assert_not_called()
 
     def test_long_tool_loop_keeps_active_request_and_bounds_prompt_size(self):
         memory = app.Conversation()
@@ -513,7 +681,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_starts_daemon_only_on_connection_refused(self):
         self.stack.enter_context(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.work / "state")}))
-        with patch.object(app, "api", side_effect=[ConnectionRefusedError(), {"version": "0.4.4"}]), \
+        with patch.object(app, "api", side_effect=[ConnectionRefusedError(), ConnectionRefusedError(), {"version": "0.4.4"}]), \
                 patch.object(app.subprocess, "Popen") as spawn:
             app.connect()
             spawn.assert_called_once()
