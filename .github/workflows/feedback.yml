@@ -1,5 +1,7 @@
 name: Real model feedback benchmark
-on: workflow_dispatch
+on:
+  push:
+    branches: [bench/validate-v035]
 permissions:
   contents: read
 jobs:
@@ -9,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        pair: [1, 2, 3, baseline-feedback]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,10 +28,40 @@ jobs:
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
             -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
       - name: Run one matched pair with the real model
+        if: matrix.pair != 'baseline-feedback'
         run: |
           trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
           sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout 1800 --output "$RUNNER_TEMP/feedback-results"
+            --model qwen2.5-coder:7b --allow-cpu --timeout 300 --output "$RUNNER_TEMP/feedback-results"
+      - name: Run a separate feedback revision from the historical public baseline
+        if: matrix.pair == 'baseline-feedback'
+        run: |
+          trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
+          sudo /usr/bin/python3 -u - "$RUNNER_TEMP/feedback-results" <<'PY'
+          import hashlib, json, runpy, sys
+          from pathlib import Path
+          b = runpy.run_path("benchmarks/compare_aider.py")
+          dest = Path(sys.argv[1])
+          issue = next(i for i in b["ISSUES"] if i.name == "context-budget")
+          _, src, tests = b["inputs"](issue)
+          initial = b["focus"](src, issue.symbols)
+          assert hashlib.sha256(initial.encode()).hexdigest() == "797ba8999c98fbfdf4fc32b1aa7676b8c87bf1d0ff50de419fd04b22d33d550d"
+          model = "qwen2.5-coder:7b"
+          b["app"].prepare("ollama:" + model, allow_cpu=True)
+          passed, observed = b["public_example"](src)
+          assert not passed and "expected an empty string" in observed
+          revision = ("\nThis public example was run on your starting draft:\n" + b["PUBLIC_EXAMPLE"]
+                      + "\nObserved result (program output):\n" + observed
+                      + "\nReview the draft in focus.py against the original request. Fix remaining problems before submission.")
+          entry, draft, submitted = b["trial"](issue, src, tests, "localmodel", model, None, dest, 900, initial, revision)
+          if draft is not None:
+              (dest / "focus.py").write_text(draft)
+          if submitted is not None:
+              entry["public_passed"], output = b["public_example"](submitted)
+              (dest / "public.log").write_text(output)
+          (dest / "report.json").write_text(json.dumps(entry, indent=2))
+          print(entry)
+          PY
       - name: Preserve the report, patches, and logs
         if: always()
         uses: actions/upload-artifact@v4
