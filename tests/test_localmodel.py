@@ -220,6 +220,19 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_identical_invalid_exact_edits_switch_once_to_the_current_function(self):
+        path = self.work / "app.py"
+        path.write_text("class Api:\n    def normalize(self, value):\n        return value\n")
+        bad = json.dumps({"action": "edit", "path": path.name, "old": "return value", "new": "if"})
+        corrected = {"edits": [{"before": "return value", "code": "if value is None:\n    return 0"}]}
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=[bad, bad, bad, json.dumps(corrected)]) as chat:
+            app.workspace_request("test", self.root, None, memory, "/repair app.py make Api.normalize handle None")
+        self.assertEqual(chat.call_count, 4)
+        self.assertIn("return 0", path.read_text())
+        self.assertEqual(memory.last_trace["outcome"], "answered")
+        self.assertIn("syntax recovery", [e.get("event") for e in memory.last_trace["events"]])
+
     def test_checked_repair_runs_the_quoted_command_on_each_saved_candidate(self):
         path = self.work / "small file.py"
         path.write_text("def value():\n    return 2\n")
