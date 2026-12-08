@@ -147,7 +147,7 @@ python3 benchmarks/compare_aider.py --feedback-pairs 3 --model qwen2.5-coder:7b
 
 the repair request follows the test output. when localmodel tries to finish with the target unchanged, it reads the file and gives the model one more opportunity to edit. a second unchanged answer is recorded as `unchanged`. each trial reports file changes separately from test scores.
 
-the same suite can run from the manual **real model feedback benchmark** workflow on github actions. it uses the 7b weights on a cpu runner, keeps bubblewrap grading enabled, and uploads the report, patches, and logs. use `--allow-cpu` for the same behavior on a machine without gpu offload.
+the same suite can run from the manual **real model feedback benchmark** workflow on github actions. each pair gets its own cpu runner and a 30-minute limit per attempt. the workflow preserves alternating revision order and uploads a report, patches, and logs for each pair. the local command uses a five-minute limit per attempt. use `--allow-cpu` and `--timeout 1800` to run with the hosted time limit locally.
 
 this runs nine localmodel sessions on the historical `context-budget` issue. for each pair, the model writes one draft. two new sessions then revise identical copies with the same request and time limit. the feedback session also sees the python check for `excerpt("café", 0) == ""` and its actual output on that draft. the control session receives only the revision request. the runner alternates which revision goes first. use `--tool aider --aider /path/to/aider` to run the same experiment with aider.
 
