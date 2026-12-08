@@ -244,17 +244,17 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(checks, [False, False, True])
         shell.return_value.close.assert_called_once()
 
-    def test_checked_repair_rejects_invalid_regions_without_partial_writes(self):
+    def test_checked_repair_keeps_valid_scoped_edits_and_retries_rejected_regions(self):
         path = self.work / "sample.py"
         original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
         path.write_text(original)
-        replies = ["def one():\n    return 4", '{"edits":[{"start":1,"end":2,"text":"pass"}]}'] * 3
+        replies = ["def one():\n    return 4"] + ['{"edits":[{"old":"other function","new":"pass"}]}'] * 3
         trace = []
         with patch.object(app, "chat", side_effect=replies):
             result = app.checked_repair("model", self.root, app.Conversation(), path.name, "repair one and Two.value",
                                         lambda: (True, "ok"), trace, {})
         self.assertEqual(result, "unverified")
-        self.assertEqual(path.read_text(), original)
+        self.assertEqual(path.read_text(), original.replace("return 1", "return 4"))
         self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
 
     def test_checked_paged_repair_can_only_write_the_named_target(self):

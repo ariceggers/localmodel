@@ -70,7 +70,7 @@ def main(aider):
                 system = payload["messages"][0]["content"]
                 if "Return only the complete corrected Python function" in system:
                     answer = 'def excerpt(text, limit):\n    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")'
-                elif "Use the shown inclusive line numbers" in system:
+                elif "Copy the shortest unique source fragment" in system:
                     answer = '{"edits":[]}'
                 elif payload.get("format") == "json":
                     messages = payload["messages"]

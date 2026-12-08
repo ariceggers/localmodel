@@ -171,7 +171,7 @@ def local_worker(model, trace_path, timeout, *, checked=False):
                         return False, f"Cannot reconstruct the public example: {exc}"
                     return public_example(submitted)
                 outcome = app.checked_repair("ollama:" + model, root, app.Conversation(), "focus.py",
-                                             prompt + "\nPublic check:\n" + PUBLIC_EXAMPLE, check, trace, usage)
+                                             prompt, check, trace, usage, check_source=PUBLIC_EXAMPLE)
             else:
                 answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), prompt,
                                       trace=trace, usage=usage, repair_file="focus.py")
