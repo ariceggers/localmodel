@@ -2,6 +2,7 @@
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -9,11 +10,29 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+from unittest.mock import patch
 
 bench = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmarks/compare_aider.py"))
 
 
+def check_worker_timeout():
+    app = bench["app"]
+    def request(*args, trace, **kwargs):
+        trace.append({"action": "read", "path": "focus.py"})
+        return app.api("chat", {})
+
+    with tempfile.TemporaryDirectory() as temp, patch.object(app, "run_turn", request), \
+            patch.object(app, "api", side_effect=TimeoutError("timed out")) as api, \
+            patch("sys.stdin", io.StringIO("repair focus.py")):
+        trace = Path(temp) / "trace.json"
+        assert bench["local_worker"]("test", trace, 1800) == 1
+        api.assert_called_once_with("chat", {}, timeout=1800)
+        record = json.loads(trace.read_text())
+        assert record["outcome"] == "failed: timed out" and record["events"][0]["action"] == "read"
+
+
 def main(aider):
+    check_worker_timeout()
     issue = bench["ISSUES"][0]
     _, baseline, _ = bench["inputs"](issue)
     old = bench["focus"](baseline, issue.symbols).rstrip()

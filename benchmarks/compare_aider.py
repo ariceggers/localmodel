@@ -21,6 +21,7 @@ import time
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
@@ -151,7 +152,9 @@ def grade(source, tests, names):
     return bool(passed), output
 
 
-def local_worker(model, trace_path):
+def local_worker(model, trace_path, timeout):
+    # This process serves a single trial. Its parent enforces the total wall-clock limit.
+    app.api = partial(app.api, timeout=timeout)
     root = os.open(".", app.DIRECTORY)
     try:
         trace, usage = [], Counter()
@@ -161,7 +164,7 @@ def local_worker(model, trace_path):
             outcome = "answered" if answer is not None else "turn limit"
             if trace and trace[-1].get("event") == "repair unchanged":
                 outcome = "unchanged"
-        except app.LauncherError as exc:
+        except (app.LauncherError, OSError) as exc:
             outcome = f"failed: {exc}"
         record = json.dumps({"outcome": outcome, "events": trace, "usage": usage})
         app.save_text(trace_path, record + "\n")
@@ -227,7 +230,7 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
                "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
                "OLLAMA_API_BASE": "http://" + app.HOST, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
         if tool == "localmodel":
-            command = [sys.executable, str(SCRIPT), "--local-worker", model, str(trace_path.resolve())]
+            command = [sys.executable, str(SCRIPT), "--local-worker", model, str(trace_path.resolve()), str(timeout)]
         else:
             aid_model = "ollama_chat/" + model
             settings = area / "settings.json"
@@ -424,8 +427,8 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 4 and sys.argv[1] == "--local-worker":
-            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3])))
+        if len(sys.argv) == 5 and sys.argv[1] == "--local-worker":
+            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4])))
         main()
     except (app.LauncherError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"compare_aider: {exc}")
