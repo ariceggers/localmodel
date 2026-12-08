@@ -179,7 +179,7 @@ to verify a repair with a project test, quote the command and any path containin
 /repair --check "python3 -m unittest discover -s tests" parser.py handle an empty input file
 ```
 
-the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals and reports success when the target has changed and the supplied check exits zero. inspect `/trace` for check results. a failing repair leaves the last saved edit available for inspection with `/diff`.
+the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals and reports success when the target has changed and the supplied check exits zero. for python files, the model can work on named functions separately. the editor checks each proposed function and supplies the outer indentation for method edits. inspect `/trace` for check results and rejected edits. a failing repair leaves the last saved edit available for inspection with `/diff`.
 
 for a `/repair` target up to 8 kibibytes, localmodel includes a numbered copy when it fits the available prompt budget. the repair-specific system instruction lets the model finish by submitting several line replacements together. localmodel verifies the source still matches, checks every range, and saves the changes in one write. larger files use the paged file tools.
 
