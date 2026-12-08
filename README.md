@@ -159,7 +159,9 @@ the assistant can list, search, read, write, edit, rename, and delete files unde
 
 an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. after two mismatches on the same file, the model must read it again before editing or overwriting it. if it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
 
-with `/repair`, a mismatch on the named file also shows nearby numbered lines. the model can replace one of those lines, including with a multiline change, while the file still matches the preview. five mismatches at the same location in the same file contents stop the repair, even across rereads. for a `.py` target, localmodel checks python syntax before saving an edit or write and returns the error to the model if the change fails. the check uses the python version running localmodel.
+for a `/repair` target up to 8 kibibytes, localmodel includes a numbered copy when it fits the available prompt budget. the repair-specific system instruction lets the model finish by submitting several line replacements together. localmodel verifies the source still matches, checks every range, and saves the changes in one write. larger files use the paged file tools.
+
+with `/repair`, a mismatch on the named file also shows nearby numbered lines. the model can replace one of those lines, including with a multiline change, while the file still matches the preview. five mismatches at the same location in the same file contents stop the repair, even across rereads. for a `.py` target, localmodel checks python syntax before saving. identical replacements leave the file untouched. three attempts to save the same unchanged contents or the same syntactically invalid python stop the request and record the reason in `/trace`.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. the terminal shows which files it opened.
 - `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.

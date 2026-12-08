@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.3.5
+
+- Give small named repairs a numbered copy of the target when the prompt budget permits. The model can submit ordered line replacements in one atomic write after source and syntax checks.
+- Report whether a repair edit changed the file. Leave identical contents untouched and stop repeated attempts to submit the same unchanged or invalid candidate.
+
 ## v0.3.4
 
 - Offer verified line replacements after an exact edit misses the named repair target. Repeated misses at the same location now stop with a specific reason, including when reads intervene.
