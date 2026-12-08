@@ -1026,6 +1026,28 @@ class LaunchTests(unittest.TestCase):
         self.assertIn(f"next_offset={app.PAGE}", text)
         self.assertIn("prompt tokens 24, generated tokens 6, generation time 0.500s", text)
 
+    def test_abrupt_exit_recovers_completed_file_operations_without_replaying(self):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def responses():
+                    yield {"action": "write", "path": "answer.txt", "text": "saved"}
+                    yield {"action": "read", "path": "answer.txt"}
+                    os._exit(42)
+                self.replies = responses()
+                self.launch("--model", self.model, prompts=["Write and read answer.txt"])
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 42)
+        self.assertEqual((self.work / "answer.txt").read_text(), "saved")
+        (self.work / "answer.txt").write_text("edited between sessions")
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["request"], "Write and read answer.txt")
+            self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+            self.assertEqual([e["action"] for e in memory.last_trace["events"]], ["write", "read"])
+        self.assertEqual((self.work / "answer.txt").read_text(), "edited between sessions")
+
     def test_failed_request_keeps_partial_trace_on_resume(self):
         with self.assertRaisesRegex(app.LauncherError, "disconnected"), \
                 patch.object(app, "chat", side_effect=['{"action":"list","path":"."}', app.LauncherError("disconnected")]), \
@@ -1044,7 +1066,8 @@ class LaunchTests(unittest.TestCase):
         journal, = app.session_paths(app.sessions_dir())
         self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
         events = [json.loads(line) for line in journal.read_text().splitlines()]
-        self.assertEqual(events[1]["content"], "Trace the cobalt package")
+        first_user = next(event for event in events if event["kind"] == "message" and event["role"] == "user")
+        self.assertEqual(first_user["content"], "Trace the cobalt package")
         self.assertEqual(events[-1]["kind"], "compact")
         self.config.write_text("hf.co/another/model")
         self.replies = iter([{"answer": "Continuing."}])

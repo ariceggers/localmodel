@@ -1239,6 +1239,16 @@ def system_message(shell, resumed, root=None, mcp=None, read_only=False):
     return {"role": "system", "content": text}
 
 
+class TraceEvents(list):
+    def __init__(self, checkpoint):
+        super().__init__()
+        self.checkpoint = checkpoint
+
+    def append(self, event):
+        super().append(event)
+        self.checkpoint(event)
+
+
 class Conversation:
     def __init__(self, journal=None, journal_path=None):
         self.journal = journal
@@ -1274,7 +1284,12 @@ class Conversation:
             self.summary = event["summary"]
             del self.messages[:count]
         elif kind == "trace":
-            self.last_trace = event
+            if (event.get("partial") == "step" and self.last_trace and self.last_trace.get("partial")
+                    and self.last_trace["request"] == event["request"]):
+                self.last_trace["events"].extend(event["events"])
+                self.last_trace["usage"] = event["usage"]
+            else:
+                self.last_trace = event
         elif kind == "reset":
             self.summary = ""
             self.messages.clear()
@@ -1916,8 +1931,16 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
         memory.add("assistant", json.dumps(result))
         return
     request = prompt
-    events = []
+    label = excerpt(request, 240)
     usage = Counter()
+    events = []
+    if memory.journal is not None:
+        def checkpoint(event=None):
+            memory.record({"kind": "trace", "partial": "start" if event is None else "step",
+                           "request": label, "outcome": "completion unconfirmed",
+                           "events": [] if event is None else [event], "usage": dict(usage)})
+        checkpoint()
+        events = TraceEvents(checkpoint)
     outcome = "interrupted"
     repair_file = None
     try:
@@ -1967,7 +1990,7 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
         outcome = f"failed: {exc}"
         raise
     finally:
-        memory.record({"kind": "trace", "request": excerpt(request, 240), "outcome": outcome,
+        memory.record({"kind": "trace", "request": label, "outcome": outcome,
                        "events": events, "usage": dict(usage)})
 
 

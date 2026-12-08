@@ -157,7 +157,12 @@ def local_worker(model, trace_path, timeout, *, checked=False):
     app.api = partial(app.api, timeout=timeout)
     root = os.open(".", app.DIRECTORY)
     try:
-        trace, usage = [], Counter()
+        usage = Counter()
+        def save_progress(_event=None):
+            app.save_text(trace_path, json.dumps({"outcome": "completion unconfirmed", "partial": True,
+                                                  "events": trace, "usage": usage}) + "\n")
+        trace = app.TraceEvents(save_progress)
+        save_progress()
         try:
             prompt = sys.stdin.read()
             if checked:
@@ -260,7 +265,13 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
         result.update(tool=tool, issue=issue.name, interventions=0, changed=None)
         if tool == "localmodel" and trace_path.exists():
             worker = json.loads(trace_path.read_text())
-            result["outcome"] = worker["outcome"]
+            result["trace_complete"] = not worker.get("partial", False)
+            if worker.get("partial"):
+                result["outcome"] = "timed out" if result["agent_status"] == "timeout" else "interrupted"
+            else:
+                result["outcome"] = worker["outcome"]
+            result["checks_run"] = sum(e.get("event") == "repair check" for e in worker["events"])
+            result["scoped_source"] = any(e.get("event") == "repair region" for e in worker["events"])
             result["numbered_source"] = any(e.get("event") == "numbered source" for e in worker["events"])
             result["submitted_ranges"] = sum(e.get("ranges", 0) for e in worker["events"] if e.get("action") == "submit")
             reads = [e for e in worker["events"] if e.get("action") == "read" and e.get("path") in ("focus.py", "./focus.py") and "error" not in e]

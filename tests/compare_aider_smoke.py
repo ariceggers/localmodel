@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -31,8 +32,30 @@ def check_worker_timeout():
         assert record["outcome"] == "failed: timed out" and record["events"][0]["action"] == "read"
 
 
+def check_worker_kill():
+    app = bench["app"]
+    def abrupt_exit(*args, trace, **kwargs):
+        trace.append({"event": "repair region", "symbol": "parse"})
+        os._exit(42)
+
+    with tempfile.TemporaryDirectory() as temp:
+        trace = Path(temp) / "trace.json"
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with patch.object(app, "run_turn", abrupt_exit), patch("sys.stdin", io.StringIO("repair focus.py")):
+                    bench["local_worker"]("test", trace, 100)
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 42
+        record = json.loads(trace.read_text())
+        assert record["partial"] and record["events"] == [{"event": "repair region", "symbol": "parse"}]
+
+
 def main(aider):
     check_worker_timeout()
+    check_worker_kill()
     issue = bench["ISSUES"][0]
     _, baseline, _ = bench["inputs"](issue)
     old = bench["focus"](baseline, issue.symbols).rstrip()

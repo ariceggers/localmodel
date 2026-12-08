@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve completed tool events across a killed session or timed-out benchmark worker. A resumed trace distinguishes interrupted work from a completed repair.
+
 - Add an optional sandboxed check to `/repair`. Rerun it on saved edits, expose failures in `/trace`, and report whether the check passed.
 
 ## v0.3.5
