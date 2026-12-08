@@ -30,7 +30,7 @@ jobs:
           sudo apt-get install -y bubblewrap zstd
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
-            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
+            -d '{"model":"hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
       - name: Download the previous hosted Qwen submission
         uses: actions/download-artifact@v4
         with:
@@ -43,7 +43,7 @@ jobs:
           trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
           printf '%s  %s\n' '338e32b7302ec280b25b88c88d2a695847e7d84b931b83e97422ddffe84f7f39' "$RUNNER_TEMP/prior-run/focus.py" | sha256sum --check
           sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout 900 --output "$RUNNER_TEMP/feedback-results" \
+            --model hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M --allow-cpu --timeout 900 --output "$RUNNER_TEMP/feedback-results" \
             --replay-draft "$RUNNER_TEMP/prior-run/focus.py"
       - name: Preserve the report, patches, and logs
         if: always()
