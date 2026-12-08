@@ -257,6 +257,22 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(path.read_text(), original)
         self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
 
+    def test_checked_paged_repair_can_only_write_the_named_target(self):
+        path = self.work / "large"
+        path.write_text("old\n" + ("x" * 65536))
+        checker = self.work / "test.txt"
+        checker.write_text("original")
+        replies = [json.dumps({"action": "write", "path": checker.name, "text": "ignore"}),
+                   json.dumps({"action": "edit", "path": path.name, "old": "old", "new": "new"}),
+                   '{"answer":"saved"}']
+        trace = []
+        with patch.object(app, "chat", side_effect=replies):
+            result = app.checked_repair("model", self.root, app.Conversation(), path.name, "rename the prefix",
+                                        lambda: (path.read_text().startswith("new"), ""), trace, {})
+        self.assertEqual(result, "verified")
+        self.assertEqual(checker.read_text(), "original")
+        self.assertTrue(any("can only edit" in event.get("error", "") for event in trace))
+
     def test_checked_repair_reports_timeout_and_keeps_a_failing_saved_edit(self):
         path = self.work / "data"
         path.write_text("old\n")

@@ -1483,7 +1483,7 @@ def repair_digest(root, path):
     return digest.digest()
 
 
-def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None, usage=None, mcp=None, repair_file=None):
+def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None, usage=None, mcp=None, repair_file=None, target_only=False):
     original = repair_digest(root, repair_file) if repair_file is not None else None
     repair = RepairTarget(repair_file) if repair_file is not None else None
     retried = False
@@ -1543,6 +1543,10 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                     memory.add("assistant", json.dumps({"answer": answer}))
                 print("\n" + terminal_text(answer))
                 return answer
+            if target_only and call["action"] not in ("read", "list", "search"):
+                if (call["action"] not in ("edit", "write", "submit") or not isinstance(call.get("path"), str)
+                        or str(Path(call["path"])) != repair.path):
+                    raise ValueError(f"This checked repair can only edit {repair.path!r}.")
             if read_only:
                 if call["action"] not in ("read", "list", "search"):
                     raise ValueError("This request only allows read, list, or search.")
@@ -1658,7 +1662,7 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
 
 def checked_repair(model, root, memory, path, request, check, trace, usage):
     """Run the supplied check on disk before editing and after each saved candidate."""
-    memory.add("user", request)
+    memory.add("user", f"Repair {path!r}. {request}")
     original = repair_digest(root, path)
     guidance = project_instructions(root)
 
@@ -1695,7 +1699,7 @@ def checked_repair(model, root, memory, path, request, check, trace, usage):
             if edits is None:
                 try:
                     run_turn(model, root, None, memory, request + "\nLatest check output:\n" + diagnostic + error,
-                             trace=trace, usage=usage, repair_file=path)
+                             trace=trace, usage=usage, repair_file=path, target_only=True)
                 except LauncherError as exc:
                     trace.append({"event": "paged repair stopped", "error": str(exc)})
                     if repair_digest(root, path) == original:
