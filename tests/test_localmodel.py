@@ -220,6 +220,19 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_identical_invalid_exact_edits_switch_once_to_the_current_function(self):
+        path = self.work / "app.py"
+        path.write_text("class Api:\n    def normalize(self, value):\n        return value\n")
+        bad = json.dumps({"action": "edit", "path": path.name, "old": "return value", "new": "if"})
+        corrected = {"edits": [{"before": "return value", "code": "if value is None:\n    return 0"}]}
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=[bad, bad, bad, json.dumps(corrected)]) as chat:
+            app.workspace_request("test", self.root, None, memory, "/repair app.py make Api.normalize handle None")
+        self.assertEqual(chat.call_count, 4)
+        self.assertIn("return 0", path.read_text())
+        self.assertEqual(memory.last_trace["outcome"], "answered")
+        self.assertIn("syntax recovery", [e.get("event") for e in memory.last_trace["events"]])
+
     def test_checked_repair_runs_the_quoted_command_on_each_saved_candidate(self):
         path = self.work / "small file.py"
         path.write_text("def value():\n    return 2\n")
@@ -232,30 +245,52 @@ class ReviewTests(unittest.TestCase):
             observed.append(path.read_text().split()[-1])
             return {"state": "done", "exit_code": int(observed[-1] != "4"), "output": "got " + observed[-1]}
 
-        replies = ["def value():\n    return 3", "def value():\n    return 4"]
+        replies = ["def value():\n    return 3", "The saved result is one too small.", "def value():\n    return 4"]
         with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", side_effect=replies) as chat:
             shell.return_value.action.side_effect = check
             app.workspace_request("model", self.root, None, memory,
                                   '/repair --check "python3 check.py" "small file.py" correct value')
         self.assertEqual(observed, ["2", "3", "4"])
+        self.assertIn("one too small", chat.call_args_list[2].args[1][-1]["content"])
         self.assertIn("got 3", chat.call_args_list[1].args[1][-1]["content"])
         self.assertEqual(memory.last_trace["outcome"], "verified")
         checks = [e["passed"] for e in memory.last_trace["events"] if e.get("event") == "repair check"]
         self.assertEqual(checks, [False, False, True])
         shell.return_value.close.assert_called_once()
 
-    def test_checked_repair_rejects_invalid_regions_without_partial_writes(self):
+    def test_checked_repair_keeps_valid_scoped_edits_and_retries_rejected_regions(self):
         path = self.work / "sample.py"
         original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
         path.write_text(original)
-        replies = ["def one():\n    return 4", '{"edits":[{"start":1,"end":2,"text":"pass"}]}'] * 3
+        bad = '{"edits":[{"before":"other function","code":"pass"}]}'
+        replies = ["def one():\n    return 4", bad, "Find the right anchor.", bad, "Find the right anchor.", bad]
         trace = []
         with patch.object(app, "chat", side_effect=replies):
             result = app.checked_repair("model", self.root, app.Conversation(), path.name, "repair one and Two.value",
                                         lambda: (True, "ok"), trace, {})
         self.assertEqual(result, "unverified")
-        self.assertEqual(path.read_text(), original)
+        self.assertEqual(path.read_text(), original.replace("return 1", "return 4"))
         self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
+
+    def test_checked_repair_scopes_requirements_and_indents_method_edits(self):
+        source = self.work / "units.py"
+        source.write_bytes(b"def total(n):\r\n    return n\r\n\r\nclass Meter:\r\n    def reset(self, n):\r\n        self.n = n\r\n")
+        observed = []
+        def reply(model, messages, **kwargs):
+            prompt = messages[-1]["content"]
+            observed.append(prompt)
+            if kwargs["plain_text"]:
+                return "def total(n):\n    return max(n, 0)"
+            return json.dumps({"edits": [{"before": "self.n = n", "code": "if n < 0:\n    raise ValueError(n)"}]})
+        with patch.object(app, "chat", side_effect=reply):
+            outcome = app.checked_repair("test", self.root, app.Conversation(), source.name,
+                                         "Clamp total to zero. Make Meter.reset reject negative readings.",
+                                         lambda: (b"max(n, 0)" in source.read_bytes(), "actual = total(-1)"),
+                                         [], {}, check_source="assert total(-1) == 0")
+        self.assertEqual(outcome, "verified")
+        self.assertNotIn("reject negative", observed[0])
+        self.assertNotIn("assert total", observed[1])
+        self.assertIn(b"        if n < 0:\r\n            raise ValueError(n)\r\n", source.read_bytes())
 
     def test_checked_paged_repair_can_only_write_the_named_target(self):
         path = self.work / "large"
