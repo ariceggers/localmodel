@@ -152,24 +152,38 @@ def grade(source, tests, names):
     return bool(passed), output
 
 
-def local_worker(model, trace_path, timeout):
+def local_worker(model, trace_path, timeout, *, checked=False):
     # This process serves a single trial. Its parent enforces the total wall-clock limit.
     app.api = partial(app.api, timeout=timeout)
     root = os.open(".", app.DIRECTORY)
     try:
         trace, usage = [], Counter()
         try:
-            answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), sys.stdin.read(),
-                                  trace=trace, usage=usage, repair_file="focus.py")
-            outcome = "answered" if answer is not None else "turn limit"
-            if trace and trace[-1].get("event") == "repair unchanged":
-                outcome = "unchanged"
+            prompt = sys.stdin.read()
+            if checked:
+                issue = next(i for i in ISSUES if i.name == "context-budget")
+                original = git("show", issue.fix + "^:localmodel")
+                def check():
+                    draft = app.bench_read(root, "focus.py")
+                    try:
+                        submitted = apply_edit(original, draft, issue.symbols)
+                    except (ValueError, SyntaxError, RecursionError) as exc:
+                        return False, f"Cannot reconstruct the public example: {exc}"
+                    return public_example(submitted)
+                outcome = app.checked_repair("ollama:" + model, root, app.Conversation(), "focus.py",
+                                             prompt + "\nPublic check:\n" + PUBLIC_EXAMPLE, check, trace, usage)
+            else:
+                answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), prompt,
+                                      trace=trace, usage=usage, repair_file="focus.py")
+                outcome = "answered" if answer is not None else "turn limit"
+                if trace and trace[-1].get("event") == "repair unchanged":
+                    outcome = "unchanged"
         except (app.LauncherError, OSError) as exc:
             outcome = f"failed: {exc}"
         record = json.dumps({"outcome": outcome, "events": trace, "usage": usage})
         app.save_text(trace_path, record + "\n")
         print(record)
-        return 0 if outcome in ("answered", "unchanged") else 1
+        return 0 if outcome in ("answered", "unchanged", "verified", "unverified") else 1
     finally:
         os.close(root)
 
@@ -213,7 +227,7 @@ def verify(issues):
         print(f"{issue.name}: baseline fails, reference passes", flush=True)
 
 
-def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initial, revision=""):
+def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initial, revision="", *, checked=False):
     result_dir.mkdir()
     prompt = (issue.request + " Read and edit focus.py. It contains the editable definitions from a larger Python "
               "module. Preserve their names. You may add imports and nested helpers. Existing module globals and "
@@ -230,7 +244,8 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
                "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
                "OLLAMA_API_BASE": "http://" + app.HOST, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
         if tool == "localmodel":
-            command = [sys.executable, str(SCRIPT), "--local-worker", model, str(trace_path.resolve()), str(timeout)]
+            mode = "--checked-worker" if checked else "--local-worker"
+            command = [sys.executable, str(SCRIPT), mode, model, str(trace_path.resolve()), str(timeout)]
         else:
             aid_model = "ollama_chat/" + model
             settings = area / "settings.json"
@@ -361,10 +376,18 @@ def main():
     parser.add_argument("--pair-start", type=int, metavar="N", help="First pair number when distributing a feedback experiment.")
     parser.add_argument("--replay-draft", type=Path, metavar="FILE",
                         help="Start all feedback pairs from the same saved focus.py and rerun its public example.")
+    parser.add_argument("--checked-repair", type=Path, metavar="FILE",
+                        help="Run one verified localmodel repair on a saved context-budget candidate, then grade privately.")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
+    if args.checked_repair is not None:
+        if (args.feedback_pairs is not None or args.replay_draft is not None or args.verify
+                or args.tool not in (None, "localmodel") or args.case not in (None, "context-budget")):
+            parser.error("--checked-repair runs one localmodel context-budget repair.")
+        args.case = "context-budget"
+        args.tool = "localmodel"
     if args.replay_draft is not None and args.feedback_pairs is None:
         parser.error("--replay-draft needs --feedback-pairs.")
     if args.pair_start is not None and (args.pair_start < 1 or args.feedback_pairs is None):
@@ -402,16 +425,17 @@ def main():
     replay = None
     for issue in issues:
         _, baseline, _ = inputs(issue)
-        if args.replay_draft is not None:
+        candidate_path = args.replay_draft or args.checked_repair
+        if candidate_path is not None:
             try:
-                root = os.open(args.replay_draft.parent, app.DIRECTORY)
+                root = os.open(candidate_path.parent, app.DIRECTORY)
                 try:
-                    draft = app.bench_read(root, args.replay_draft.name)
+                    draft = app.bench_read(root, candidate_path.name)
                 finally:
                     os.close(root)
                 replay = draft, apply_edit(baseline, draft, issue.symbols)
             except (OSError, ValueError, SyntaxError, RecursionError) as exc:
-                parser.error(f"Cannot replay {args.replay_draft}: {exc}")
+                parser.error(f"Cannot replay {candidate_path}: {exc}")
     with app.bench_workspace({}) as root:
         app.ShellSession(root).close()
     aid_version = subprocess.check_output([aider, "--version"], text=True).strip() if aider else None
@@ -431,6 +455,26 @@ def main():
         (output / "public_example.py").write_text(PUBLIC_EXAMPLE, encoding="utf-8")
     app.save_text(report_file, json.dumps(report, indent=2) + "\n")
     print(f"Results: {output.resolve()}", flush=True)
+    if args.checked_repair is not None:
+        issue, = issues
+        parent, source, tests = inputs(issue)
+        initial, _ = replay
+        folder = output / "checked-repair"
+        entry, draft, submitted = trial(issue, source, tests, "localmodel", model, None, folder,
+                                        args.timeout, initial, checked=True)
+        entry.update(base_commit=parent, reference_commit=issue.fix, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
+                     public_passed=None)
+        if draft is not None:
+            (folder / "focus.py").write_bytes(draft.encode())
+        if submitted is not None:
+            entry["public_passed"], log = public_example(submitted)
+            (folder / "public.log").write_text(log + "\n")
+        report["trials"].append(entry)
+        app.save_text(report_file, json.dumps(report, indent=2) + "\n")
+        print(f"Checked repair: {entry.get('outcome', entry['agent_status'])}; public={entry['public_passed']}, private={entry['passed']}")
+        if entry.get("outcome") != "verified" or not entry["public_passed"] or not entry["passed"]:
+            raise RuntimeError(f"Checked repair did not pass all grading. See {report_file}.")
+        return
     for index, issue in enumerate(issues):
         for tool in (reversed(clients) if index % 2 else clients):
             compare_case(issue, tool, model, aider, output, args.timeout, pair_numbers, report, replay)
@@ -468,8 +512,8 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 5 and sys.argv[1] == "--local-worker":
-            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4])))
+        if len(sys.argv) == 5 and sys.argv[1] in ("--local-worker", "--checked-worker"):
+            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]), checked=sys.argv[1] == "--checked-worker"))
         main()
     except (app.LauncherError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"compare_aider: {exc}")
