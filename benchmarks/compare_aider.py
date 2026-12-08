@@ -294,7 +294,9 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         record = next((m for m in app.api("tags")["models"] if app.same_model(m, model)), {})
         if record.get("digest") != report["digest"]:
             raise RuntimeError("Model digest changed during comparison.")
-        entry, draft, submitted = trial(issue, source, tests, tool, model, aider, output / folder, timeout, initial, revision)
+        checked = condition == "feedback" and report.get("checked_feedback", False)
+        entry, draft, submitted = trial(issue, source, tests, tool, model, aider, output / folder, timeout,
+                                        initial, revision, checked=checked)
         entry.update(base_commit=parent, reference_commit=issue.fix)
         if pair is not None:
             entry.update(pair=pair, condition=condition, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
@@ -347,7 +349,7 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
                     + "\nObserved result (program output):\n" + observation)
         for condition in (("control", "feedback") if pair % 2 else ("feedback", "control")):
             attempt(prefix + condition, draft, pair=pair, condition=condition,
-                    revision=(feedback if condition == "feedback" else "") + review)
+                    revision=(feedback if condition == "feedback" and not report.get("checked_feedback") else "") + review)
 
 
 def paired_summary(entries, pair_numbers, score="passed"):
@@ -376,12 +378,16 @@ def main():
     parser.add_argument("--pair-start", type=int, metavar="N", help="First pair number when distributing a feedback experiment.")
     parser.add_argument("--replay-draft", type=Path, metavar="FILE",
                         help="Start all feedback pairs from the same saved focus.py and rerun its public example.")
+    parser.add_argument("--check-feedback", action="store_true",
+                        help="Use a live public check on the feedback arm; keep the draft and control unchanged.")
     parser.add_argument("--checked-repair", type=Path, metavar="FILE",
                         help="Run one verified localmodel repair on a saved context-budget candidate, then grade privately.")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
+    if args.check_feedback and (not args.feedback_pairs or args.tool not in (None, "localmodel")):
+        parser.error("--check-feedback requires --feedback-pairs with localmodel.")
     if args.checked_repair is not None:
         if (args.feedback_pairs is not None or args.replay_draft is not None or args.verify
                 or args.tool not in (None, "localmodel") or args.case not in (None, "context-budget")):
@@ -450,6 +456,7 @@ def main():
     output.mkdir(parents=True)
     report_file = output / "report.json"
     if args.feedback_pairs:
+        report["checked_feedback"] = args.check_feedback
         report["feedback_pairs"] = args.feedback_pairs
         report["pair_start"] = pair_numbers.start
         (output / "public_example.py").write_text(PUBLIC_EXAMPLE, encoding="utf-8")

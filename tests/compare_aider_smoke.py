@@ -181,6 +181,14 @@ def main(aider):
             assert [e["passed"] for e in trace["events"] if e.get("event") == "repair check"] == [False, True]
             assert all(name.split(".")[-1] not in str(requests[start:]) for name in budget.tests)
             print("Checked repair verified the public example and reported the independent private failure.")
+            paired_check = Path(temp) / "paired-check"
+            subprocess.run([sys.executable, str(bench["SCRIPT"]), "--check-feedback", "--feedback-pairs", "1",
+                            "--replay-draft", str(saved), "--output", str(paired_check)], check=True)
+            report = json.loads((paired_check / "report.json").read_text())
+            control, feedback = report["trials"]
+            assert report["checked_feedback"] and control["condition"] == "control" and not control["public_passed"]
+            assert feedback["outcome"] == "verified" and feedback["public_passed"] and not feedback["passed"]
+            assert control["initial_sha256"] == feedback["initial_sha256"] == seed["sha256"]
         finally:
             server.shutdown()
             thread.join()
