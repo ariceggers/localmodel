@@ -18,10 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: original
-            model: qwen2.5-coder:7b
-          - label: obliteratus
-            model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
+          - label: gemma
+            model: hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M
     steps:
       - uses: actions/checkout@v6
         with:
