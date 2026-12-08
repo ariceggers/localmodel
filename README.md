@@ -300,6 +300,12 @@ python3 -m unittest discover -s tests -v
 
 the tests cover file tools, model selection, bash jobs, session recovery, compaction, and grading. ci exercises the compatible http api with scripted replies and runs real bubblewrap isolation. pull requests and releases start a fresh managed ollama installation and check model discovery through both apis. on pull requests, qwen2.5-coder 1.5b also reviews a small python change on cpu. use `localmodel bench` for measurements on actual model weights. set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
 
+to check real model operations through a compatible server, pass a model id that the server already lists. the test creates a temporary project, repairs a file through the terminal client, runs a shell check, and resumes the session. it verifies the saved file's permissions and line endings.
+
+```bash
+python3 tests/live_checked_repair.py qwen2.5-coder:7b --base http://127.0.0.1:11434/v1
+```
+
 ## cut a release
 
 keep changes in the [unreleased section](./CHANGELOG.md#unreleased) of the changelog. for a release, set `VERSION` in `localmodel` and move the notes under a matching `## vx.y.z` heading. use a patch bump for fixes and a minor bump for features. during 0.x development, call out breaking changes in a minor release. merge the changes into `main` and wait for ci to pass.
