@@ -248,7 +248,7 @@ class ReviewTests(unittest.TestCase):
         path = self.work / "sample.py"
         original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
         path.write_text(original)
-        replies = ["def one():\n    return 4"] + ['{"edits":[{"old":"other function","new":"pass"}]}'] * 3
+        replies = ["def one():\n    return 4"] + ['{"edits":[{"before":"other function","code":"pass"}]}'] * 3
         trace = []
         with patch.object(app, "chat", side_effect=replies):
             result = app.checked_repair("model", self.root, app.Conversation(), path.name, "repair one and Two.value",
@@ -256,6 +256,26 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(result, "unverified")
         self.assertEqual(path.read_text(), original.replace("return 1", "return 4"))
         self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
+
+    def test_checked_repair_scopes_requirements_and_indents_method_edits(self):
+        source = self.work / "units.py"
+        source.write_bytes(b"def total(n):\r\n    return n\r\n\r\nclass Meter:\r\n    def reset(self, n):\r\n        self.n = n\r\n")
+        observed = []
+        def reply(model, messages, **kwargs):
+            prompt = messages[-1]["content"]
+            observed.append(prompt)
+            if kwargs["plain_text"]:
+                return "def total(n):\n    return max(n, 0)"
+            return json.dumps({"edits": [{"before": "self.n = n", "code": "if n < 0:\n    raise ValueError(n)"}]})
+        with patch.object(app, "chat", side_effect=reply):
+            outcome = app.checked_repair("test", self.root, app.Conversation(), source.name,
+                                         "Clamp total to zero. Make Meter.reset reject negative readings.",
+                                         lambda: (b"max(n, 0)" in source.read_bytes(), "actual = total(-1)"),
+                                         [], {}, check_source="assert total(-1) == 0")
+        self.assertEqual(outcome, "verified")
+        self.assertNotIn("reject negative", observed[0])
+        self.assertNotIn("assert total", observed[1])
+        self.assertIn(b"        if n < 0:\r\n            raise ValueError(n)\r\n", source.read_bytes())
 
     def test_checked_paged_repair_can_only_write_the_named_target(self):
         path = self.work / "large"
