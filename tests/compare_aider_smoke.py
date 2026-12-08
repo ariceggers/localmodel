@@ -71,12 +71,14 @@ def main(aider):
                     messages = payload["messages"]
                     prompt = messages[-1]["content"]
                     action = {"answer": "Finished."}
-                    if prompt.startswith(budget.request):
+                    if budget.request in prompt and not prompt.startswith("Tool result:"):
                         revision_prompts.append(prompt)
                         header = "def excerpt(text, limit):\n"
                         if "Review the draft" not in prompt:
-                            action = {"action": "edit", "path": "focus.py", "old": header,
-                                      "new": header + "    # Shared draft.\n"}
+                            number, = [int(line.split("|", 1)[0]) for line in prompt.splitlines()
+                                       if line.endswith("|" + header.rstrip())]
+                            action = {"action": "submit", "edits": [{"start": number, "end": number,
+                                      "text": header + "    # Shared draft."}]}
                         elif bench["PUBLIC_EXAMPLE"] in prompt:
                             if sum(bench["PUBLIC_EXAMPLE"] in p for p in revision_prompts) == 1:
                                 # This repairs only the public example, leaving private cases broken.
@@ -126,6 +128,7 @@ def main(aider):
             assert recovery["pairs"] == [2, 3] and recovery["public"]["feedback_only"] == 2
             assert recovery["private"] == report["pair_outcomes"]
             assert len(revision_prompts) == len(trials)
+            assert all(t["numbered_source"] and t["submitted_ranges"] == 1 for t in trials if t["condition"] == "draft")
             for entry, prompt in zip(trials, revision_prompts):
                 assert all(test.split(".")[-1] not in prompt for test in budget.tests)
                 feedback = entry["condition"] == "feedback"

@@ -232,7 +232,7 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("actual = 5", chat.call_args_list[1].args[1][-1]["content"])
         self.assertEqual(source.read_text(), "actual = 0\n")
         self.assertEqual(memory.last_trace["outcome"], "answered")
-        self.assertEqual(memory.last_trace["events"][0]["reason"], "repair target unchanged")
+        self.assertIn("repair target unchanged", [event.get("reason") for event in memory.last_trace["events"]])
 
     def test_repair_records_unchanged_after_one_retry_including_noop_write(self):
         source = self.work / "focus.py"
@@ -306,8 +306,80 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", side_effect=chat), contextlib.redirect_stdout(io.StringIO()):
             app.workspace_request("demo", self.root, None, memory, "/repair calc.py fix the result")
         self.assertEqual(source.read_bytes(), b"def answer():\r\n    value = 2\r\n    return value\r\n")
-        self.assertIn(2, memory.last_trace["events"][0]["offered_lines"])
-        self.assertEqual(memory.last_trace["events"][1]["line"], 2)
+        edits = [e for e in memory.last_trace["events"] if e.get("action") == "edit"]
+        self.assertIn(2, edits[0]["offered_lines"])
+        self.assertEqual(edits[1]["line"], 2)
+
+    def test_repair_submits_verified_ranges_in_one_response(self):
+        source = self.work / "small file.py"
+        source.write_bytes("name = 'α'\r\n# keep\r\nresult = 0".encode())
+        memory = app.Conversation()
+        submit = {"action": "submit", "edits": [{"start": 1, "end": 1, "text": "name = 'β'"},
+                  {"start": 3, "end": 3, "text": "a = 3\nresult = a"}]}
+        with patch.object(app, "chat", return_value=json.dumps(submit)) as chat, contextlib.redirect_stdout(io.StringIO()):
+            app.workspace_request("demo", self.root, None, memory, '/repair "small file.py" fix both values')
+        self.assertEqual(chat.call_count, 1)
+        self.assertIn("3|result = 0", chat.call_args.args[1][-1]["content"])
+        self.assertEqual(source.read_bytes(), "name = 'β'\r\n# keep\r\na = 3\r\nresult = a".encode())
+        self.assertEqual(memory.last_trace["outcome"], "answered")
+        self.assertTrue(memory.last_trace["events"][-1]["changed"])
+
+    def test_repair_submission_is_atomic_and_rejects_stale_or_unseen_source(self):
+        source = self.work / "focus.py"
+        source.write_text("x = 1\ny = 2\n")
+        repair = app.RepairTarget(source.name)
+        row = {"start": 1, "end": 1, "text": "x = 3"}
+        def submit(*edits):
+            return app.file_tool(self.root, {"action": "submit", "path": "focus.py", "edits": list(edits)}, {}, repair)
+        with self.assertRaisesRegex(ValueError, "numbered source"):
+            submit(row)
+        def offer(request):
+            return repair.offer_submission(self.root, [{"role": "system", "content": "Edit files."},
+                                                       {"role": "user", "content": request}])
+        self.assertTrue(offer("repair"))
+        for invalid in [row, {"start": 2, "end": 3, "text": ""}, {"start": True, "end": 2, "text": ""},
+                        {"start": 2, "end": 2, "text": "x = ["}]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                submit(row, invalid)
+            self.assertEqual(source.read_text(), "x = 1\ny = 2\n")
+        source.write_text("x = 10\ny = 2\n")
+        with self.assertRaisesRegex(ValueError, "current file"):
+            submit(row)
+        self.assertEqual(source.read_text(), "x = 10\ny = 2\n")
+        for text, history in [("x" * 8193, "repair"), ("x", "z" * app.PROMPT_BYTES)]:
+            source.write_text(text)
+            self.assertFalse(offer(history))
+
+    def test_unchanged_repair_edits_keep_the_inode_and_bound_repetition(self):
+        source = self.work / "focus.py"
+        source.write_text("result = 0\n")
+        inode = source.stat().st_ino
+        reply = json.dumps({"action": "edit", "path": source.name, "old": "0", "new": "0"})
+        memory = app.Conversation()
+        with patch.object(app, "chat", return_value=reply) as chat, contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(app.LauncherError, "three identical unchanged"):
+            app.workspace_request("demo", self.root, None, memory, "/repair focus.py fix the result")
+        self.assertEqual(chat.call_count, 3)
+        self.assertEqual(source.stat().st_ino, inode)
+        self.assertFalse(memory.last_trace["events"][1]["changed"])
+
+    def test_submission_restoring_starting_contents_still_verifies_net_change(self):
+        source = self.work / "focus.py"
+        source.write_text("x = 1\n")
+        memory = app.Conversation()
+        context = memory.context
+        def next_context(*args, **kwargs):
+            if memory.messages[-1]["content"].startswith("Tool result:") and "nonempty edits" in memory.messages[-1]["content"]:
+                source.write_text("x = 2\n")
+            return context(*args, **kwargs)
+        replies = [{"action": "submit", "edits": []},
+                   {"action": "submit", "edits": [{"start": 1, "end": 1, "text": "x = 1"}]},
+                   {"answer": "No further edits."}, {"answer": "Unchanged."}]
+        with patch.object(memory, "context", side_effect=next_context), patch.object(app, "chat", side_effect=map(json.dumps, replies)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            app.workspace_request("demo", self.root, None, memory, "/repair focus.py fix it")
+        self.assertEqual(memory.last_trace["outcome"], "unchanged")
+        self.assertEqual(source.read_text(), "x = 1\n")
 
     def test_named_repair_rejects_invalid_python_and_stale_line_edits(self):
         source = self.work / "focus.py"

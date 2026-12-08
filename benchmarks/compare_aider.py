@@ -246,6 +246,8 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
         if tool == "localmodel" and trace_path.exists():
             worker = json.loads(trace_path.read_text())
             result["outcome"] = worker["outcome"]
+            result["numbered_source"] = any(e.get("event") == "numbered source" for e in worker["events"])
+            result["submitted_ranges"] = sum(e.get("ranges", 0) for e in worker["events"] if e.get("action") == "submit")
             reads = [e for e in worker["events"] if e.get("action") == "read" and e.get("path") in ("focus.py", "./focus.py") and "error" not in e]
             result["model_read_target"] = any("reason" not in e for e in reads)
             result["recovery_read"] = any(e.get("reason") == "repair target unchanged" for e in reads)

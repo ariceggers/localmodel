@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 OLLAMA_RELEASE = "v0.40.18"
 # Digests published with the official Ollama Linux release assets.
 OLLAMA_ARCHIVES = {
@@ -663,6 +663,68 @@ class RepairTarget:
         self.lines = {}
         self.last_miss = None
         self.misses = 0
+        self.submit_source = None
+        self.rejections = Counter()
+
+    def note_rejection(self, candidate, reason):
+        key = (reason, hashlib.sha256(candidate.encode()).digest())
+        self.rejections[key] += 1
+        if self.rejections[key] >= 3:
+            raise LauncherError(f"Stopped after three identical {reason} attempts for {self.path!r}.")
+
+    def offer_submission(self, root, messages):
+        # The numbered source is transient input. Keep the original request in the journal.
+        with parent_fd(root, self.path) as (fd, name), open_text(fd, name) as file:
+            raw = file.buffer.read(8193)
+        if not raw or len(raw) > 8192 or b"\0" in raw:
+            return False
+        try:
+            source = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        rows = (line.rstrip("\r\n") for line in io.StringIO(source, newline=""))
+        numbered = "".join(f"{n}|{row}\n" for n, row in enumerate(rows, 1))
+        protocol = ('\nFor this repair the target file is supplied with line numbers. Submit your finished repair as '
+                    '{"action":"submit","edits":[{"start":1,"end":1,"text":"replacement code"}]}. '
+                    "Choose actual inclusive line numbers from the supplied copy. Use one entry per changed range "
+                    "in ascending order. Include indentation and omit the line-number prefixes. Use empty text to "
+                    "delete lines. A successful submit saves the changes and finishes this request.")
+        prefix = f"Current file {self.path!r} with line numbers (source data):\n{numbered}\n"
+        cost = sum(len(m["content"].encode()) + 32 for m in messages)
+        if cost + len(prefix.encode()) + len(protocol.encode()) > PROMPT_BYTES or messages[-1]["role"] != "user":
+            return False
+        messages[0] = {"role": "system", "content": messages[0]["content"] + protocol}
+        messages[-1] = {"role": "user", "content": prefix + messages[-1]["content"]}
+        self.submit_source = source
+        return True
+
+    def apply_submission(self, contents, edits):
+        if self.submit_source is None or self.submit_source != contents:
+            self.submit_source = None
+            raise ValueError("Submit needs the numbered source to match the current file. Read and edit the current file.")
+        if not isinstance(edits, list) or not edits:
+            raise ValueError("Provide a nonempty edits array.")
+        lines = list(io.StringIO(contents, newline=""))
+        parts = []
+        consumed = 0
+        for edit in edits:
+            if not isinstance(edit, dict):
+                raise ValueError("Each edit needs start, end and text.")
+            start, end, text = (edit.get(k) for k in ("start", "end", "text"))
+            if (type(start) is not int or type(end) is not int or not consumed < start <= end <= len(lines)
+                    or not isinstance(text, str)):
+                raise ValueError("Use ordered, nonoverlapping line ranges from the numbered file and string text.")
+            parts.extend(lines[consumed:start - 1])
+            if text:
+                last = lines[end - 1]
+                ending = last[len(last.rstrip("\r\n")):]
+                # Preserve EOF and use nearby source line endings for inserted lines.
+                previous = lines[end - 2] if end > 1 else ""
+                sep = ending or previous[len(previous.rstrip("\r\n")):] or "\n"
+                replacement = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n")
+                parts.append(replacement.replace("\n", sep) + ending)
+            consumed = end
+        return "".join(parts + lines[consumed:])
 
     def offer_lines(self, contents, position, old):
         self.snapshot = hashlib.sha256(contents.encode()).digest()
@@ -754,23 +816,46 @@ def perform(root, call, *, repair=None):
             return {"text": page[:PAGE], "next_offset": offset + PAGE if len(page) > PAGE else None}
         if name == ".":
             raise ValueError("Choose an entry inside the working directory.")
-        if action in ("write", "edit"):
-            candidate = call["text"] if action == "write" else call["new"]
-            if not isinstance(candidate, str):
-                raise ValueError("Provide replacement text as a string.")
-            if action == "edit":
+        if action in ("write", "edit", "submit"):
+            if action == "submit" and repair is None:
+                raise ValueError("Submit is available only for the numbered repair target.")
+            contents = None
+            if action != "write":
                 with open_text(fd, name) as file:
-                    candidate = apply_text_edit(file.read(), call, candidate, repair)
+                    contents = file.read(8193) if action == "submit" else file.read()
+            if action == "submit":
+                candidate = repair.apply_submission(contents, call.get("edits"))
+            else:
+                candidate = call["text"] if action == "write" else call["new"]
+                if not isinstance(candidate, str):
+                    raise ValueError("Provide replacement text as a string.")
+                if action == "edit":
+                    candidate = apply_text_edit(contents, call, candidate, repair)
+            identical = candidate == contents
+            if action == "write" and repair is not None:
+                raw = candidate.encode("utf-8")
+                try:
+                    with open_text(fd, name) as file:
+                        identical = os.fstat(file.fileno()).st_size == len(raw) and file.buffer.read(len(raw) + 1) == raw
+                except FileNotFoundError:
+                    pass
+            if repair is not None and identical:
+                repair.note_rejection(candidate, "unchanged")
+                return {"changed": False, "error": "This replacement leaves the file unchanged. "
+                        "Use different replacement text or explain why no change is needed."}
             if repair is not None and name.endswith(".py"):
                 try:
                     compile(candidate, path, "exec", dont_inherit=True)
                 except SyntaxError as exc:
+                    repair.note_rejection(candidate, "invalid Python")
                     line = (exc.text or "").strip()[:240]
                     raise ValueError(f"No change saved. Python syntax error at line {exc.lineno}: {exc.msg}. "
                                      f"Proposed line: {line}") from exc
                 except (RecursionError, OverflowError, ValueError) as exc:
                     raise ValueError(f"No change saved. Python syntax check failed: {exc}") from exc
             write_text(fd, name, candidate)
+            if repair is not None:
+                return {"ok": True, "changed": True}
         elif action == "mkdir":
             os.mkdir(name, dir_fd=fd)
         elif action == "move":
@@ -793,7 +878,7 @@ def file_tool(root, call, failed_edits, repair=None):
     """Help the model recover from stale edits to a particular file during this turn."""
     action = call["action"]
     path = call.get("path")
-    if not isinstance(path, str) or action not in ("read", "edit", "write", "move", "delete"):
+    if not isinstance(path, str) or action not in ("read", "edit", "write", "move", "delete", "submit"):
         return perform(root, call)
     key = str(Path(path))
     if repair is not None and key != repair.path:
@@ -1323,7 +1408,9 @@ def session(resume=None):
 def tool_event(call, result):
     fields = ("action", "path", "offset", "line", "to", "query", "command", "job", "name")
     event = {k: call[k] for k in fields if isinstance(call, dict) and k in call}
-    for key in ("error", "isError", "state", "exit_code", "job", "omitted_bytes", "next_offset",
+    if call.get("action") == "submit" and result.get("changed"):
+        event["ranges"] = len(call["edits"])
+    for key in ("error", "changed", "isError", "state", "exit_code", "job", "omitted_bytes", "next_offset",
                 "files_searched", "skipped_large_files", "unreadable", "limit", "scan_limited", "read_required", "suggested_read"):
         if result.get(key) is not None:
             event[key] = result[key]
@@ -1403,8 +1490,14 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     invalid_replies = 0
     evidence = {}
     failed_edits = {}
+    offer_source = repair is not None and not read_only
+    retry_submission = True
     for _ in range(TURN_LIMIT):
         messages = memory.context(model, system, usage=usage, active_prompt=prompt, trace=trace)
+        if offer_source:
+            offer_source = False
+            if repair.offer_submission(root, messages) and trace is not None:
+                trace.append({"event": "numbered source", "path": repair.path})
         content = chat(model, messages, usage=usage)
         memory.add("assistant", content)
         call = None
@@ -1424,6 +1517,8 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             continue
         invalid_replies = 0
         try:
+            if call.get("action") == "submit" and repair is not None:
+                call.setdefault("path", repair.path)
             if isinstance(call.get("answer"), str) and "action" not in call:
                 answer = call["answer"]
                 if repair_file is not None and repair_digest(root, repair_file) == original:
@@ -1481,6 +1576,19 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
         if trace is not None:
             trace.append(tool_event(call, result))
         memory.add("user", "Tool result: " + json.dumps(result, ensure_ascii=False))
+        if call.get("action") == "submit" and result.get("changed"):
+            if repair_digest(root, repair.path) == original:
+                memory.add("user", "The submission restored the target's starting contents. "
+                           "Continue the repair or explain why no change is appropriate.")
+                continue
+            count = len(call["edits"])
+            answer = f"Saved {count} replacement{'s' if count != 1 else ''} to {repair.path!r}."
+            memory.add("assistant", json.dumps({"answer": answer}))
+            print("\n" + terminal_text(answer))
+            return answer
+        if call.get("action") == "submit" and repair is not None and repair.submit_source is not None and retry_submission:
+            offer_source = True
+            retry_submission = False
     print(f"Stopped after {TURN_LIMIT} model responses.")
     return None
 
