@@ -265,7 +265,7 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
     return result, draft, submitted
 
 
-def compare_case(issue, tool, model, aider, output, timeout, pairs, report):
+def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, report):
     parent, source, tests = inputs(issue)
     initial = focus(source, issue.symbols)
 
@@ -289,11 +289,11 @@ def compare_case(issue, tool, model, aider, output, timeout, pairs, report):
         app.save_text(output / "report.json", json.dumps(report, indent=2) + "\n")
         return entry, draft
 
-    if pairs is None:
+    if pair_numbers is None:
         attempt(issue.name + "-" + tool, initial)
         return
     review = "\nReview the draft in focus.py against the original request. Fix remaining problems before submission."
-    for pair in range(1, pairs + 1):
+    for pair in pair_numbers:
         prefix = f"{issue.name}-{tool}-{pair:02d}-"
         draft_dir = prefix + "draft"
         entry, draft = attempt(draft_dir, initial, pair=pair, condition="draft")
@@ -331,15 +331,21 @@ def main():
     parser.add_argument("--case", choices=[issue.name for issue in ISSUES], help="Run one issue.")
     parser.add_argument("--feedback-pairs", type=int, metavar="N",
                         help="Compare N matched context-budget revisions with and without public test feedback (default client: localmodel).")
+    parser.add_argument("--pair-start", type=int, metavar="N", help="First pair number when distributing a feedback experiment.")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
+    if args.pair_start is not None and (args.pair_start < 1 or args.feedback_pairs is None):
+        parser.error("--pair-start needs a positive number and --feedback-pairs.")
+    pair_numbers = None
     if args.feedback_pairs is not None:
         if args.feedback_pairs < 1 or args.case not in (None, "context-budget") or args.verify:
             parser.error("--feedback-pairs needs a positive count and the context-budget case in inference mode.")
         args.case = "context-budget"
         args.tool = args.tool or "localmodel"
+        first = args.pair_start or 1
+        pair_numbers = range(first, first + args.feedback_pairs)
     issues = [i for i in ISSUES if not args.case or i.name == args.case]
     if args.timeout < 1:
         parser.error("--timeout must be positive")
@@ -379,15 +385,16 @@ def main():
     report_file = output / "report.json"
     if args.feedback_pairs:
         report["feedback_pairs"] = args.feedback_pairs
+        report["pair_start"] = pair_numbers.start
         (output / "public_example.py").write_text(PUBLIC_EXAMPLE, encoding="utf-8")
     app.save_text(report_file, json.dumps(report, indent=2) + "\n")
     print(f"Results: {output.resolve()}", flush=True)
     for index, issue in enumerate(issues):
         for tool in (reversed(clients) if index % 2 else clients):
-            compare_case(issue, tool, model, aider, output, args.timeout, args.feedback_pairs, report)
+            compare_case(issue, tool, model, aider, output, args.timeout, pair_numbers, report)
     if args.feedback_pairs:
         entries = report["trials"]
-        counts = report["pair_outcomes"] = paired_summary(entries, range(1, args.feedback_pairs + 1))
+        counts = report["pair_outcomes"] = paired_summary(entries, pair_numbers)
         failing = [e["pair"] for e in entries if e["condition"] == "draft"
                    and e["agent_status"] == "completed" and e["public_passed"] is False]
         recovery = report["failed_example_drafts"] = {
