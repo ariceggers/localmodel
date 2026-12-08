@@ -8,11 +8,20 @@ permissions:
 jobs:
   feedback:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read
+    env:
+      BENCH_MODEL: ${{ matrix.model }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        include:
+          - label: coder
+            model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
+          - label: gemma
+            model: hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M
     steps:
       - uses: actions/checkout@v6
         with:
@@ -27,19 +36,38 @@ jobs:
           sudo apt-get install -y bubblewrap zstd
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
-            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Run one matched pair with the real model
-        env:
-          TRIAL_SECONDS: ${{ github.event_name == 'push' && '300' || '1800' }}
+            -d "$(python3 -c 'import json,os;print(json.dumps(dict(model=os.environ["BENCH_MODEL"],stream=False)))')" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
+      - name: Exercise the interactive compatible client with real weights
+        run: sudo python3 -u tests/live_checked_repair.py "$BENCH_MODEL"
+      - name: Download the previous hosted Qwen submission
+        if: always() && matrix.label == 'gemma'
+        uses: actions/download-artifact@v4
+        with:
+          name: feedback-pair-baseline-feedback
+          path: ${{ runner.temp }}/prior-run
+          github-token: ${{ github.token }}
+          run-id: 48119575893
+      - name: Check the durable trace after a real model deadline
+        if: always() && matrix.label == 'gemma'
         run: |
           trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
-          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout "$TRIAL_SECONDS" --output "$RUNNER_TEMP/feedback-results"
-      - name: Preserve the report, patches, and logs
-        if: always()
+          if sudo /usr/bin/python3 -u benchmarks/compare_aider.py --checked-repair "$RUNNER_TEMP/prior-run/focus.py" --model "$BENCH_MODEL" --allow-cpu --timeout 8 --output "$RUNNER_TEMP/feedback-results"; then
+            exit 1
+          fi
+          sudo /usr/bin/python3 - "$RUNNER_TEMP/feedback-results" <<'PYCODE'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          trial, = json.loads((root / 'report.json').read_text())['trials']
+          trace = json.loads((root / 'checked-repair/agent-trace.json').read_text())
+          assert trial['agent_status'] == 'timeout' and trial['outcome'] == 'timed out' and not trial['trace_complete'], trial
+          assert trace['partial'] and trial['checks_run'] >= 1 and trial['scoped_source'], trace
+          print('PASS: timeout retained the public check and last requested source region.')
+          PYCODE
+      - name: Preserve timeout progress and submitted file
+        if: always() && matrix.label == 'gemma'
         uses: actions/upload-artifact@v4
         with:
-          name: feedback-pair-${{ matrix.pair }}
+          name: timeout-progress
           path: ${{ runner.temp }}/feedback-results/
           if-no-files-found: warn
           retention-days: 14
