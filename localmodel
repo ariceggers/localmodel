@@ -1577,6 +1577,10 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             trace.append(tool_event(call, result))
         memory.add("user", "Tool result: " + json.dumps(result, ensure_ascii=False))
         if call.get("action") == "submit" and result.get("changed"):
+            if repair_digest(root, repair.path) == original:
+                memory.add("user", "The submission restored the target's starting contents. "
+                           "Continue the repair or explain why no change is appropriate.")
+                continue
             count = len(call["edits"])
             answer = f"Saved {count} replacement{'s' if count != 1 else ''} to {repair.path!r}."
             memory.add("assistant", json.dumps({"answer": answer}))

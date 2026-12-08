@@ -333,7 +333,10 @@ class ReviewTests(unittest.TestCase):
             return app.file_tool(self.root, {"action": "submit", "path": "focus.py", "edits": list(edits)}, {}, repair)
         with self.assertRaisesRegex(ValueError, "numbered source"):
             submit(row)
-        self.assertTrue(repair.offer_submission(self.root, [{"role": "user", "content": "repair"}]))
+        def offer(request):
+            return repair.offer_submission(self.root, [{"role": "system", "content": "Edit files."},
+                                                       {"role": "user", "content": request}])
+        self.assertTrue(offer("repair"))
         for invalid in [row, {"start": 2, "end": 3, "text": ""}, {"start": True, "end": 2, "text": ""},
                         {"start": 2, "end": 2, "text": "x = ["}]:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
@@ -345,7 +348,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(source.read_text(), "x = 10\ny = 2\n")
         for text, history in [("x" * 8193, "repair"), ("x", "z" * app.PROMPT_BYTES)]:
             source.write_text(text)
-            self.assertFalse(repair.offer_submission(self.root, [{"role": "user", "content": history}]))
+            self.assertFalse(offer(history))
 
     def test_unchanged_repair_edits_keep_the_inode_and_bound_repetition(self):
         source = self.work / "focus.py"
@@ -359,6 +362,24 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(chat.call_count, 3)
         self.assertEqual(source.stat().st_ino, inode)
         self.assertFalse(memory.last_trace["events"][1]["changed"])
+
+    def test_submission_restoring_starting_contents_still_verifies_net_change(self):
+        source = self.work / "focus.py"
+        source.write_text("x = 1\n")
+        memory = app.Conversation()
+        context = memory.context
+        def next_context(*args, **kwargs):
+            if memory.messages[-1]["content"].startswith("Tool result:") and "nonempty edits" in memory.messages[-1]["content"]:
+                source.write_text("x = 2\n")
+            return context(*args, **kwargs)
+        replies = [{"action": "submit", "edits": []},
+                   {"action": "submit", "edits": [{"start": 1, "end": 1, "text": "x = 1"}]},
+                   {"answer": "No further edits."}, {"answer": "Unchanged."}]
+        with patch.object(memory, "context", side_effect=next_context), patch.object(app, "chat", side_effect=map(json.dumps, replies)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            app.workspace_request("demo", self.root, None, memory, "/repair focus.py fix it")
+        self.assertEqual(memory.last_trace["outcome"], "unchanged")
+        self.assertEqual(source.read_text(), "x = 1\n")
 
     def test_named_repair_rejects_invalid_python_and_stale_line_edits(self):
         source = self.work / "focus.py"
