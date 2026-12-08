@@ -287,7 +287,12 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
             if submitted is not None:
                 entry["public_passed"], feedback = public_example(submitted)
                 (output / folder / "public.log").write_text(feedback + "\n", encoding="utf-8")
-        print(f"  tests {'PASS' if entry['passed'] else 'FAIL'} | {entry['seconds']}s | {entry['agent_status']}", flush=True)
+        status = entry["agent_status"]
+        if status != "completed" and entry.get("outcome"):
+            status += f" ({app.terminal_text(entry['outcome'])})"
+        print(f"  tests {'PASS' if entry['passed'] else 'FAIL'} | {entry['seconds']}s | {status}", flush=True)
+        if entry.get("grading_error"):
+            print(f"  grading error: {app.terminal_text(entry['grading_error'])}", flush=True)
         report["trials"].append(entry)
         app.save_text(output / "report.json", json.dumps(report, indent=2) + "\n")
         return entry, draft

@@ -55,7 +55,7 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 OLLAMA_RELEASE = "v0.40.18"
 # Digests published with the official Ollama Linux release assets.
 OLLAMA_ARCHIVES = {
@@ -649,12 +649,81 @@ class EditMismatch(ValueError):
                 if position >= 0:
                     break
         self.offset = max(0, position - 120)
+        self.position = position
+        self.recovery = {}
         self.preview = contents[self.offset:self.offset + 480]
         reason = "occurs more than once" if ambiguous else "was not found"
         super().__init__(f"The old text {reason}. Copy a unique block from the current file, including whitespace.")
 
 
-def perform(root, call):
+class RepairTarget:
+    def __init__(self, path):
+        self.path = str(Path(path))
+        self.snapshot = None
+        self.lines = {}
+        self.last_miss = None
+        self.misses = 0
+
+    def offer_lines(self, contents, position, old):
+        self.snapshot = hashlib.sha256(contents.encode()).digest()
+        location = (self.snapshot, position if position >= 0 else old)
+        self.misses = self.misses + 1 if location == self.last_miss else 1
+        self.last_miss = location
+        if self.misses >= 5:
+            raise LauncherError(f"Stopped after five edit mismatches at the same location in {self.path!r}.")
+        position = max(0, position)
+        self.lines.clear()
+        near = []
+        start = 0
+        for number, raw in enumerate(io.StringIO(contents, newline=""), 1):
+            if start > position + 240:
+                break
+            end = start + len(raw)
+            body = raw.rstrip("\r\n")
+            if end > position - 120 and len(body) <= 400:
+                distance = max(start - position, position - end + 1, 0)
+                near.append((distance, number, start, body))
+            start = end
+        shown = []
+        closest = sorted(near)[:5]
+        for _, number, start, body in sorted(closest, key=lambda row: row[1]):
+            self.lines[number] = (start, start + len(body))
+            shown.append({"line": number, "text": body})
+        if not shown:
+            return {}
+        return {"lines": shown, "hint": 'To replace a shown line, use {"action":"edit","path":"filename",'
+                '"line":N,"new":"replacement with indentation"}. You may use multiple replacement lines.'}
+
+    def replace_line(self, contents, number, new):
+        if type(number) is not int or number not in self.lines:
+            raise ValueError("Choose a line shown in the latest edit mismatch for this target.")
+        if hashlib.sha256(contents.encode()).digest() != self.snapshot:
+            raise ValueError("The file has changed since those lines were shown. Read it and retry an exact edit.")
+        start, end = self.lines[number]
+        ending = re.match(r"\r\n|\r|\n", contents[end:end + 2])
+        if ending:
+            new = new.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").replace("\n", ending[0])
+        return contents[:start] + new + contents[end:]
+
+
+def apply_text_edit(contents, call, new, repair):
+    if "line" in call:
+        if repair is None or "old" in call:
+            raise ValueError("Use line only for a shown repair target line, without old.")
+        return repair.replace_line(contents, call["line"], new)
+    old = call.get("old")
+    if not isinstance(old, str) or not old:
+        raise ValueError("Provide nonempty old text and a replacement string.")
+    position = contents.find(old)
+    if position < 0 or contents.find(old, position + 1) >= 0:
+        mismatch = EditMismatch(contents, old, position)
+        if repair is not None:
+            mismatch.recovery = repair.offer_lines(contents, mismatch.position, old)
+        raise mismatch
+    return contents.replace(old, new, 1)
+
+
+def perform(root, call, *, repair=None):
     action = call["action"]
     if action == "overview":
         return project_overview(root)
@@ -685,18 +754,23 @@ def perform(root, call):
             return {"text": page[:PAGE], "next_offset": offset + PAGE if len(page) > PAGE else None}
         if name == ".":
             raise ValueError("Choose an entry inside the working directory.")
-        if action == "write":
-            write_text(fd, name, call["text"])
-        elif action == "edit":
-            old, new = call["old"], call["new"]
-            if not isinstance(old, str) or not old or not isinstance(new, str):
-                raise ValueError("Provide nonempty old text and a replacement string.")
-            with open_text(fd, name) as file:
-                contents = file.read()
-            position = contents.find(old)
-            if position < 0 or contents.find(old, position + 1) >= 0:
-                raise EditMismatch(contents, old, position)
-            write_text(fd, name, contents.replace(old, new, 1))
+        if action in ("write", "edit"):
+            candidate = call["text"] if action == "write" else call["new"]
+            if not isinstance(candidate, str):
+                raise ValueError("Provide replacement text as a string.")
+            if action == "edit":
+                with open_text(fd, name) as file:
+                    candidate = apply_text_edit(file.read(), call, candidate, repair)
+            if repair is not None and name.endswith(".py"):
+                try:
+                    compile(candidate, path, "exec", dont_inherit=True)
+                except SyntaxError as exc:
+                    line = (exc.text or "").strip()[:240]
+                    raise ValueError(f"No change saved. Python syntax error at line {exc.lineno}: {exc.msg}. "
+                                     f"Proposed line: {line}") from exc
+                except (RecursionError, OverflowError, ValueError) as exc:
+                    raise ValueError(f"No change saved. Python syntax check failed: {exc}") from exc
+            write_text(fd, name, candidate)
         elif action == "mkdir":
             os.mkdir(name, dir_fd=fd)
         elif action == "move":
@@ -715,29 +789,32 @@ def perform(root, call):
     return {"ok": True}
 
 
-def file_tool(root, call, failed_edits):
+def file_tool(root, call, failed_edits, repair=None):
     """Help the model recover from stale edits to a particular file during this turn."""
     action = call["action"]
     path = call.get("path")
     if not isinstance(path, str) or action not in ("read", "edit", "write", "move", "delete"):
         return perform(root, call)
     key = str(Path(path))
+    if repair is not None and key != repair.path:
+        repair = None
     failures, offset = failed_edits.get(key, (0, 0))
-    if failures >= 2 and action in ("edit", "write"):
+    offered_line = repair is not None and action == "edit" and "line" in call
+    if failures >= 2 and action in ("edit", "write") and not offered_line:
         hint = f"Read {path!r} before editing it again. Use character offset {offset}."
         if failures >= 3:
             raise LauncherError(f"Stopped after repeated edits without reading the file. {hint}")
         failed_edits[key] = (3, offset)
         return {"error": hint, "read_required": True, "suggested_read": {"action": "read", "path": path, "offset": offset}}
     try:
-        result = perform(root, call)
+        result = perform(root, call, repair=repair)
     except EditMismatch as exc:
         failed_edits[key] = (failures + 1, exc.offset)
         required = failures >= 1
         hint = " Read this file before editing it again." if required else ""
         return {"error": str(exc) + hint, "read_required": required,
                 "suggested_read": {"action": "read", "path": path, "offset": exc.offset},
-                "source_offset": exc.offset, "source_excerpt": exc.preview}
+                "source_offset": exc.offset, "source_excerpt": exc.preview, **exc.recovery}
     if action != "read" or result["text"] or call.get("offset", 0) == 0:
         failed_edits.pop(key, None)
     if action == "move":
@@ -1244,7 +1321,7 @@ def session(resume=None):
 
 
 def tool_event(call, result):
-    fields = ("action", "path", "offset", "to", "query", "command", "job", "name")
+    fields = ("action", "path", "offset", "line", "to", "query", "command", "job", "name")
     event = {k: call[k] for k in fields if isinstance(call, dict) and k in call}
     for key in ("error", "isError", "state", "exit_code", "job", "omitted_bytes", "next_offset",
                 "files_searched", "skipped_large_files", "unreadable", "limit", "scan_limited", "read_required", "suggested_read"):
@@ -1257,6 +1334,8 @@ def tool_event(call, result):
         event["truncated_files"] = [item["path"] for item in result["excerpts"] if item["truncated"]]
     if "matches" in result:
         event["matches"] = [f"{m['path']}:{m['line']}" for m in result["matches"]]
+    if "lines" in result:
+        event["offered_lines"] = [row["line"] for row in result["lines"]]
     if result.get("exit_code") and result.get("output"):
         event["output_tail"] = result["output"][-1000:]
     return event
@@ -1317,6 +1396,7 @@ def repair_digest(root, path):
 
 def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None, usage=None, mcp=None, repair_file=None):
     original = repair_digest(root, repair_file) if repair_file is not None else None
+    repair = RepairTarget(repair_file) if repair_file is not None else None
     retried = False
     memory.add("user", prompt)
     system = system_message(shell, memory.resumed, root, mcp, read_only)
@@ -1386,7 +1466,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 show_job(result)
             else:
                 print(f"  [{call['action']!r}] {call.get('path', '.')!r}", flush=True)
-                result = file_tool(root, call, failed_edits)
+                result = file_tool(root, call, failed_edits, repair)
                 if "error" in result:
                     print(terminal_text(f"  Tool error: {result['error']}"))
                 if read_only:
