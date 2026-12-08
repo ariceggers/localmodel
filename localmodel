@@ -1631,7 +1631,7 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": body + " for " + name + ":\n" + textwrap.dedent(block)}]
         if sum(len(m["content"].encode()) + 32 for m in messages) > PROMPT_BYTES:
-            raise OverflowError("Use paged editing for this source.")
+            return None
         reply = chat(model, messages, usage=usage, plain_text=True).strip("\n")
         fence = re.fullmatch(r"\s*```(?:python|py)?[ \t]*\n(.*?)\n```\s*", reply, re.S | re.I)
         code = textwrap.dedent(fence[1] if fence else reply)
@@ -1647,7 +1647,7 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": body + (f" for {name}" if name else "") + ":\n" + numbered}]
     if sum(len(m["content"].encode()) + 32 for m in messages) > PROMPT_BYTES:
-        raise OverflowError("Use paged editing for this source.")
+        return None
     proposal = json.loads(chat(model, messages, usage=usage))
     edits = proposal.get("edits") if isinstance(proposal, dict) else None
     if not isinstance(edits, list) or any(not isinstance(e, dict) or type(e.get("start")) is not int
@@ -1661,6 +1661,7 @@ def checked_repair(model, root, memory, path, request, check, trace, usage):
     memory.add("user", request)
     original = repair_digest(root, path)
     guidance = project_instructions(root)
+
     def observe():
         before = repair_digest(root, path)
         passed, output = check()
@@ -1671,41 +1672,52 @@ def checked_repair(model, root, memory, path, request, check, trace, usage):
         print(f"  [check] {'passed' if passed else 'failed'}", flush=True)
         if not passed:
             print(output, flush=True)
-        return passed, output
+        return passed, output, before
 
-    passed, diagnostic = observe()
+    passed, diagnostic, _ = observe()
     error = ""
     verified = False
     for attempt in range(1, 4):
         try:
             with parent_fd(root, path) as (fd, filename), open_text(fd, filename) as file:
                 source = file.read(65537)
-            if not source or len(source) > 65536:
-                raise OverflowError("Use paged editing for this source.")
-            lines = list(io.StringIO(source, newline=""))
-            edits = []
-            for name, start, end in repair_regions(path, source, request, diagnostic):
-                edits.extend(propose_region(model, path, lines, name, start, end, request,
-                                            diagnostic + error, guidance, usage))
-            if not edits:
-                raise ValueError("The proposal contains no changes.")
-            target = RepairTarget(path)
-            target.submit_source = source
-            call = {"action": "submit", "path": path, "edits": edits}
-            result = perform(root, call, repair=target)
-            trace.append(tool_event(call, result))
-            if not result.get("changed"):
-                raise ValueError(result.get("error", "The proposal left the target unchanged."))
-        except OverflowError:
-            run_turn(model, root, None, memory, request + "\nLatest check output:\n" + diagnostic + error,
-                     trace=trace, usage=usage, repair_file=path)
+            edits = None
+            if source and len(source) <= 65536:
+                edits = []
+                lines = list(io.StringIO(source, newline=""))
+                for name, start, end in repair_regions(path, source, request, diagnostic):
+                    region = propose_region(model, path, lines, name, start, end, request,
+                                            diagnostic + error, guidance, usage)
+                    if region is None:
+                        edits = None
+                        break
+                    edits.extend(region)
+            if edits is None:
+                try:
+                    run_turn(model, root, None, memory, request + "\nLatest check output:\n" + diagnostic + error,
+                             trace=trace, usage=usage, repair_file=path)
+                except LauncherError as exc:
+                    trace.append({"event": "paged repair stopped", "error": str(exc)})
+                    if repair_digest(root, path) == original:
+                        raise
+            else:
+                if not edits:
+                    raise ValueError("The proposal contains no changes.")
+                target = RepairTarget(path)
+                target.submit_source = source
+                call = {"action": "submit", "path": path, "edits": edits}
+                result = perform(root, call, repair=target)
+                trace.append(tool_event(call, result))
+                if not result.get("changed"):
+                    raise ValueError(result.get("error", "The proposal left the target unchanged."))
         except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
             error = "\nPrevious proposal rejected: " + excerpt(str(exc), 400)
+            print(terminal_text(error.strip()), flush=True)
             trace.append({"event": "repair proposal rejected", "attempt": attempt, "error": error.strip()})
             continue
-        passed, diagnostic = observe()
+        passed, diagnostic, checked_digest = observe()
         error = ""
-        if passed and repair_digest(root, path) != original:
+        if passed and original != checked_digest == repair_digest(root, path):
             verified = True
             break
     outcome = "verified" if verified else "unverified"
@@ -2053,6 +2065,7 @@ COMMAND_HELP = """
 /bench [RUNS] [REPORT]   Benchmark the selected model
 /diff, /review [FOCUS]    Inspect local Git changes or request a read-only review
 /repair FILE REQUEST      Repair an existing file and check for a saved change
+/repair --check "CMD" FILE REQUEST   Run a workspace check before and after edits
 /mcp                     Show connected tools and connection commands
 /overview, /prompt, /trace, /compact, /reset
 /version, /update [VERSION], /help, /exit

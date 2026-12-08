@@ -67,7 +67,12 @@ def main(aider):
                 answer = '{"answer":"ready"}'
             else:
                 requests.append(payload)
-                if payload.get("format") == "json":
+                system = payload["messages"][0]["content"]
+                if "Return only the complete corrected Python function" in system:
+                    answer = 'def excerpt(text, limit):\n    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")'
+                elif "Use the shown inclusive line numbers" in system:
+                    answer = '{"edits":[]}'
+                elif payload.get("format") == "json":
                     messages = payload["messages"]
                     prompt = messages[-1]["content"]
                     action = {"answer": "Finished."}
@@ -165,6 +170,17 @@ def main(aider):
             assert bench["PUBLIC_EXAMPLE"] not in control and bench["PUBLIC_EXAMPLE"] in feedback
             assert all(name.split(".")[-1] not in control + feedback for name in budget.tests)
             print("Replay checked the saved patch, preserved its bytes and isolated its new runtime failure.")
+            checked = Path(temp) / "checked"
+            start = len(requests)
+            result = subprocess.run([sys.executable, str(bench["SCRIPT"]), "--checked-repair", str(saved),
+                                     "--output", str(checked)])
+            entry, = json.loads((checked / "report.json").read_text())["trials"]
+            assert result.returncode == 1 and entry["public_passed"] and not entry["passed"], entry
+            assert entry["outcome"] == "verified" and saved.read_bytes() == original
+            trace = json.loads((checked / "checked-repair" / "agent-trace.json").read_text())
+            assert [e["passed"] for e in trace["events"] if e.get("event") == "repair check"] == [False, True]
+            assert all(name.split(".")[-1] not in str(requests[start:]) for name in budget.tests)
+            print("Checked repair verified the public example and reported the independent private failure.")
         finally:
             server.shutdown()
             thread.join()

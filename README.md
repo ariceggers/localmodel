@@ -49,6 +49,7 @@ open a terminal in the project you want to work on and run `localmodel`. a promp
 | `/models`, `/model id`, `/test` | list available models, select one, or rerun its readiness check. |
 | `/sessions`, `/resume [id]` | list and restore project sessions. |
 | `/diff`, `/review [focus]` | show local git changes or ask the model for a read-only review. |
+| `/repair --check "command" file request` | run a bash check before editing and after each saved candidate. |
 | `/repair file request` | repair an existing file and verify that its contents changed. quote paths containing spaces. |
 | `/mcp`, `/mcp connect program [arg ...]`, `/mcp off` | inspect, connect, or disconnect a local tools server. |
 | `/shell on`, `/shell off` | start isolated bash or stop its jobs and disable it. |
@@ -155,6 +156,7 @@ to test a retry on a patch the model already wrote, pass its saved `focus.py`. t
 
 ```bash
 python3 benchmarks/compare_aider.py --feedback-pairs 1 --replay-draft /path/to/focus.py --model qwen2.5-coder:7b
+python3 benchmarks/compare_aider.py --checked-repair /path/to/focus.py --model qwen2.5-coder:7b
 ```
 
 the runner reinserts each valid submission into the historical launcher and executes the public example inside a fresh bubblewrap sandbox. it grades the patch separately with the two original private tests. `report.json` records the starting file hash, public result and private score for each attempt. `pair_outcomes` counts pairs where both revisions passed, only the control passed, only the feedback revision passed, or neither passed. `failed_example_drafts` shows how often each revision fixed an observed public failure and passed private grading. an interrupted client or an ungradable initial draft makes the pair incomplete. each attempt directory keeps its submitted file and public output when available. three pairs are a small sample on one issue.
@@ -164,6 +166,14 @@ the runner reinserts each valid submission into the historical launcher and exec
 the assistant can list, search, read, write, edit, rename, and delete files under the launch directory. file tools operate as the calling user and do not follow symlinks.
 
 an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. after two mismatches on the same file, the model must read it again before editing or overwriting it. if it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
+
+to verify a repair with a project test, quote the command and any path containing spaces.
+
+```text
+/repair --check "python3 -m unittest discover -s tests" parser.py handle an empty input file
+```
+
+the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals and reports success when the target has changed and the supplied check exits zero. inspect `/trace` for check results. a failing repair leaves the last saved edit available for inspection with `/diff`.
 
 for a `/repair` target up to 8 kibibytes, localmodel includes a numbered copy when it fits the available prompt budget. the repair-specific system instruction lets the model finish by submitting several line replacements together. localmodel verifies the source still matches, checks every range, and saves the changes in one write. larger files use the paged file tools.
 

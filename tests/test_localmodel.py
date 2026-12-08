@@ -220,6 +220,57 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_checked_repair_runs_the_quoted_command_on_each_saved_candidate(self):
+        path = self.work / "small file.py"
+        path.write_text("def value():\n    return 2\n")
+        memory = app.Conversation()
+        observed = []
+
+        def check(call, wait):
+            self.assertEqual(call, {"action": "shell", "command": "python3 check.py"})
+            self.assertEqual(wait, 60)
+            observed.append(path.read_text().split()[-1])
+            return {"state": "done", "exit_code": int(observed[-1] != "4"), "output": "got " + observed[-1]}
+
+        replies = ["def value():\n    return 3", "def value():\n    return 4"]
+        with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", side_effect=replies) as chat:
+            shell.return_value.action.side_effect = check
+            app.workspace_request("model", self.root, None, memory,
+                                  '/repair --check "python3 check.py" "small file.py" correct value')
+        self.assertEqual(observed, ["2", "3", "4"])
+        self.assertIn("got 3", chat.call_args_list[1].args[1][-1]["content"])
+        self.assertEqual(memory.last_trace["outcome"], "verified")
+        checks = [e["passed"] for e in memory.last_trace["events"] if e.get("event") == "repair check"]
+        self.assertEqual(checks, [False, False, True])
+        shell.return_value.close.assert_called_once()
+
+    def test_checked_repair_rejects_invalid_regions_without_partial_writes(self):
+        path = self.work / "sample.py"
+        original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
+        path.write_text(original)
+        replies = ["def one():\n    return 4", '{"edits":[{"start":1,"end":2,"text":"pass"}]}'] * 3
+        trace = []
+        with patch.object(app, "chat", side_effect=replies):
+            result = app.checked_repair("model", self.root, app.Conversation(), path.name, "repair one and Two.value",
+                                        lambda: (True, "ok"), trace, {})
+        self.assertEqual(result, "unverified")
+        self.assertEqual(path.read_text(), original)
+        self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
+
+    def test_checked_repair_reports_timeout_and_keeps_a_failing_saved_edit(self):
+        path = self.work / "data"
+        path.write_text("old\n")
+        memory = app.Conversation()
+        replies = ['{"edits":[{"start":1,"end":1,"text":"changed"}]}', '{"edits":[]}', '{"edits":[]}']
+        with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", side_effect=replies):
+            shell.return_value.action.side_effect = lambda call, **kw: {"state": "running", "job": 22, "output": ""}
+            app.workspace_request("model", self.root, None, memory, '/repair --check "slow command" data update it')
+        self.assertEqual(memory.last_trace["outcome"], "unverified")
+        self.assertEqual(path.read_text(), "changed\n")
+        stops = [call.args[0] for call in shell.return_value.action.call_args_list if call.args[0]["action"] == "stop"]
+        self.assertEqual(stops, [{"action": "stop", "job": 22}] * 2)
+        self.assertIn("timed out", memory.last_trace["events"][0]["output"])
+
     def test_repair_retries_an_explanation_with_the_current_file_then_saves(self):
         source = self.work / "small file.py"
         source.write_text("actual = 5\n")

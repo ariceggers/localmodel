@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an optional sandboxed check to `/repair`. Rerun it on saved edits, expose failures in `/trace`, and report whether the check passed.
+
 ## v0.3.5
 
 - Give small named repairs a numbered copy of the target when the prompt budget permits. The model can submit ordered line replacements in one atomic write after source and syntax checks.
