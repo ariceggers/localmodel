@@ -159,6 +159,8 @@ the assistant can list, search, read, write, edit, rename, and delete files unde
 
 an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. after two mismatches on the same file, the model must read it again before editing or overwriting it. if it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
 
+with `/repair`, a mismatch on the named file also shows nearby numbered lines. the model can replace one of those lines, including with a multiline change, while the file still matches the preview. five mismatches at the same location in the same file contents stop the repair, even across rereads. for a `.py` target, localmodel checks python syntax before saving an edit or write and returns the error to the model if the change fails. the check uses the python version running localmodel.
+
 - `/overview` reads excerpts from up to six project files before requesting an explanation. the terminal shows which files it opened.
 - `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.
 - `/trace` shows what happened during the last model request. it lists tool calls in order, file reads, search hits, shell exit codes, and any compaction or shortened messages. token counts and generation time sum the values the inference server reports across the request, including summarization. the launcher saves the trace when the request ends. use `/trace` after `--resume` to see it again. both inspection commands run locally and stay out of the model's conversation.

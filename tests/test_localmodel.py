@@ -288,6 +288,70 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), (prefix + correct["new"]).encode())
         self.assertEqual((self.work / "other").read_text(), "ok")
 
+    def test_named_repair_uses_a_shown_line_after_a_mismatch_and_keeps_crlf(self):
+        source = self.work / "calc.py"
+        source.write_bytes(b"def answer():\r\n    return 1\r\n")
+        miss = {"action": "edit", "path": "calc.py", "old": "def answer():\n    return 0", "new": ""}
+        memory = app.Conversation()
+        def chat(model, messages, **kwargs):
+            last = messages[-1]["content"]
+            if not last.startswith("Tool result: "):
+                return json.dumps(miss)
+            result = json.loads(last.removeprefix("Tool result: "))
+            if result.get("ok"):
+                return '{"answer":"saved"}'
+            line, = [row["line"] for row in result["lines"] if row["text"] == "    return 1"]
+            return json.dumps({"action": "edit", "path": "./calc.py", "line": line,
+                               "new": "    value = 2\n    return value\n"})
+        with patch.object(app, "chat", side_effect=chat), contextlib.redirect_stdout(io.StringIO()):
+            app.workspace_request("demo", self.root, None, memory, "/repair calc.py fix the result")
+        self.assertEqual(source.read_bytes(), b"def answer():\r\n    value = 2\r\n    return value\r\n")
+        self.assertIn(2, memory.last_trace["events"][0]["offered_lines"])
+        self.assertEqual(memory.last_trace["events"][1]["line"], 2)
+
+    def test_named_repair_rejects_invalid_python_and_stale_line_edits(self):
+        source = self.work / "focus.py"
+        original = b"items = [{'value': n} for n in range(2)]\n"
+        source.write_bytes(original)
+        repair = app.RepairTarget(source.name)
+        failures = {}
+        def act(action, **args):
+            return app.file_tool(self.root, {"path": source.name, "action": action, **args}, failures, repair)
+        act("edit", old="missing", new="")
+        for action, args in [("edit", {"old": "n}", "new": "n"}),
+                             ("write", {"text": "items = [1"}),
+                             ("edit", {"line": 1, "new": "items = [1"})]:
+            with self.subTest(action=action, args=args), self.assertRaisesRegex(ValueError, "syntax error at line 1"):
+                act(action, **args)
+            self.assertEqual(source.read_bytes(), original)
+        with self.assertRaisesRegex(ValueError, "Choose a line"):
+            act("edit", line=2, new="items = []")
+        source.write_text("items = [42]")
+        with self.assertRaisesRegex(ValueError, "file has changed"):
+            act("edit", line=1, new="items = []")
+        self.assertEqual(source.read_text(), "items = [42]")
+        other = self.work / "other.py"
+        app.file_tool(self.root, {"action": "write", "path": other.name, "text": "items = ["}, failures, repair)
+        self.assertEqual(other.read_text(), "items = [")
+        with self.assertRaisesRegex(ValueError, "only for a shown repair target line"):
+            app.file_tool(self.root, {"action": "edit", "path": other.name, "line": 1, "new": ""}, failures, repair)
+        source.write_text("items = [")
+        self.assertTrue(act("write", text="items = []")["ok"])
+
+    def test_named_repair_bounds_repeated_misses_across_fresh_reads(self):
+        source = self.work / "focus.py"
+        source.write_text("result = 0\n")
+        miss = {"action": "edit", "path": source.name, "old": "result = 0\nmissing", "new": "result = 1"}
+        read = {"action": "read", "path": source.name}
+        memory = app.Conversation()
+        replies = [json.dumps(step) for step in (miss, read) * 5]
+        with patch.object(app, "chat", side_effect=replies) as chat, contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(app.LauncherError, "five edit mismatches"):
+            app.workspace_request("demo", self.root, None, memory, "/repair focus.py fix it")
+        self.assertEqual(chat.call_count, 9)
+        self.assertEqual(source.read_text(), "result = 0\n")
+        self.assertIn("five edit mismatches", memory.last_trace["outcome"])
+
     def test_stale_edit_loop_stops_before_turn_limit_and_saves_the_reason(self):
         source = self.work / "focus.py"
         source.write_text("aaa")

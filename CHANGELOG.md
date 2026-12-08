@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.3.4
+
+- Offer verified line replacements after an exact edit misses the named repair target. Repeated misses at the same location now stop with a specific reason, including when reads intervene.
+- Check Python syntax before saving file-tool edits and writes to a named `.py` repair target. Include the worker outcome and grading errors in comparison output.
+
 ## v0.3.3
 
 - Add `/repair FILE REQUEST`. An unchanged target triggers one source read and retry, then an explicit unchanged outcome.
