@@ -143,6 +143,28 @@ def main(aider):
                     assert b"# Shared draft." in draft.read_bytes()
                     assert hashlib.sha256(draft.read_bytes()).hexdigest() == entry["initial_sha256"]
             print("Paired revisions used identical drafts and isolated public feedback from private grading.")
+            # Start from a prior edit whose runtime error differs from the original failing assertion.
+            saved = Path(temp) / "saved.py"
+            text = (folder / "context-budget-localmodel-02-draft" / "focus.py").read_text()
+            text = text.replace("if len(raw) <= limit:", "if len(raw) <= limit - len(marker):", 1)
+            original = text.replace("\n", "\r\n").encode()
+            saved.write_bytes(original)
+            replay = Path(temp) / "replay"
+            start = len(revision_prompts)
+            subprocess.run([sys.executable, str(bench["SCRIPT"]), "--feedback-pairs", "1", "--replay-draft", str(saved),
+                            "--output", str(replay)], check=True)
+            report = json.loads((replay / "report.json").read_text())
+            seed = report["replay_draft"]
+            assert saved.read_bytes() == (replay / "replay-draft" / "focus.py").read_bytes() == original
+            assert seed["sha256"] == hashlib.sha256(original).hexdigest() and not seed["public_passed"] and not seed["passed"]
+            assert [t["condition"] for t in report["trials"]] == ["control", "feedback"]
+            assert all(t["initial_sha256"] == seed["sha256"] for t in report["trials"])
+            assert report["pair_outcomes"]["feedback_only"] == 1 and report["failed_example_drafts"]["pairs"] == [1]
+            control, feedback = revision_prompts[start:]
+            assert "UnboundLocalError" not in control and "UnboundLocalError" in feedback
+            assert bench["PUBLIC_EXAMPLE"] not in control and bench["PUBLIC_EXAMPLE"] in feedback
+            assert all(name.split(".")[-1] not in control + feedback for name in budget.tests)
+            print("Replay checked the saved patch, preserved its bytes and isolated its new runtime failure.")
         finally:
             server.shutdown()
             thread.join()

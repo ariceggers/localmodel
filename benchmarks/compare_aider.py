@@ -270,7 +270,7 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
     return result, draft, submitted
 
 
-def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, report):
+def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, report, replay=None):
     parent, source, tests = inputs(issue)
     initial = focus(source, issue.symbols)
 
@@ -303,14 +303,31 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         attempt(issue.name + "-" + tool, initial)
         return
     review = "\nReview the draft in focus.py against the original request. Fix remaining problems before submission."
+    if replay is not None:
+        draft, submitted = replay
+        folder = output / "replay-draft"
+        folder.mkdir()
+        (folder / "focus.py").write_bytes(draft.encode("utf-8"))
+        passed, private_log = grade(submitted, tests, issue.tests)
+        public_passed, observation = public_example(submitted)
+        (folder / "tests.log").write_text(private_log, encoding="utf-8")
+        observation += "\n"
+        (folder / "public.log").write_text(observation, encoding="utf-8")
+        report["replay_draft"] = {"sha256": hashlib.sha256(draft.encode()).hexdigest(), "passed": passed,
+                                  "public_passed": public_passed, "base_commit": parent, "reference_commit": issue.fix}
+        app.save_text(output / "report.json", json.dumps(report, indent=2) + "\n")
+        print(f"Replaying one saved draft across {len(pair_numbers)} pair(s). "
+              f"Public example: {'PASS' if public_passed else 'FAIL'}. Private tests: {'PASS' if passed else 'FAIL'}.",
+              flush=True)
     for pair in pair_numbers:
         prefix = f"{issue.name}-{tool}-{pair:02d}-"
-        draft_dir = prefix + "draft"
-        entry, draft = attempt(draft_dir, initial, pair=pair, condition="draft")
-        if entry["public_passed"] is None or entry["agent_status"] != "completed":
-            print(f"  Pair {pair} incomplete: the draft did not finish or could not be graded.", flush=True)
-            continue
-        observation = (output / draft_dir / "public.log").read_text(encoding="utf-8")
+        if replay is None:
+            draft_dir = prefix + "draft"
+            entry, draft = attempt(draft_dir, initial, pair=pair, condition="draft")
+            if entry["public_passed"] is None or entry["agent_status"] != "completed":
+                print(f"  Pair {pair} incomplete: the draft did not finish or could not be graded.", flush=True)
+                continue
+            observation = (output / draft_dir / "public.log").read_text(encoding="utf-8")
         feedback = ("\nThis public example was run on your starting draft:\n" + PUBLIC_EXAMPLE
                     + "\nObserved result (program output):\n" + observation)
         for condition in (("control", "feedback") if pair % 2 else ("feedback", "control")):
@@ -342,10 +359,14 @@ def main():
     parser.add_argument("--feedback-pairs", type=int, metavar="N",
                         help="Compare N matched context-budget revisions with and without public test feedback (default client: localmodel).")
     parser.add_argument("--pair-start", type=int, metavar="N", help="First pair number when distributing a feedback experiment.")
+    parser.add_argument("--replay-draft", type=Path, metavar="FILE",
+                        help="Start all feedback pairs from the same saved focus.py and rerun its public example.")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
+    if args.replay_draft is not None and args.feedback_pairs is None:
+        parser.error("--replay-draft needs --feedback-pairs.")
     if args.pair_start is not None and (args.pair_start < 1 or args.feedback_pairs is None):
         parser.error("--pair-start needs a positive number and --feedback-pairs.")
     pair_numbers = None
@@ -378,8 +399,19 @@ def main():
     if output.exists():
         parser.error(f"Choose a new output directory: {output}")
     # Preflight before downloading weights or timing either client.
+    replay = None
     for issue in issues:
-        inputs(issue)
+        _, baseline, _ = inputs(issue)
+        if args.replay_draft is not None:
+            try:
+                root = os.open(args.replay_draft.parent, app.DIRECTORY)
+                try:
+                    draft = app.bench_read(root, args.replay_draft.name)
+                finally:
+                    os.close(root)
+                replay = draft, apply_edit(baseline, draft, issue.symbols)
+            except (OSError, ValueError, SyntaxError, RecursionError) as exc:
+                parser.error(f"Cannot replay {args.replay_draft}: {exc}")
     with app.bench_workspace({}) as root:
         app.ShellSession(root).close()
     aid_version = subprocess.check_output([aider, "--version"], text=True).strip() if aider else None
@@ -401,12 +433,14 @@ def main():
     print(f"Results: {output.resolve()}", flush=True)
     for index, issue in enumerate(issues):
         for tool in (reversed(clients) if index % 2 else clients):
-            compare_case(issue, tool, model, aider, output, args.timeout, pair_numbers, report)
+            compare_case(issue, tool, model, aider, output, args.timeout, pair_numbers, report, replay)
     if args.feedback_pairs:
         entries = report["trials"]
         counts = report["pair_outcomes"] = paired_summary(entries, pair_numbers)
         failing = [e["pair"] for e in entries if e["condition"] == "draft"
                    and e["agent_status"] == "completed" and e["public_passed"] is False]
+        if replay is not None and not report["replay_draft"]["public_passed"]:
+            failing = list(pair_numbers)
         recovery = report["failed_example_drafts"] = {
             "pairs": failing, "public": paired_summary(entries, failing, "public_passed"),
             "private": paired_summary(entries, failing)}
@@ -416,7 +450,7 @@ def main():
             for condition in ("control", "feedback"):
                 print(f"{condition}: {counts['both'] + counts[condition + '_only']}/{complete} private repairs passed")
         print("Paired outcomes: " + ", ".join(f"{name}={count}" for name, count in counts.items()))
-        print(f"Drafts that failed the public example: {len(failing)}")
+        print(f"Pairs starting from a failed public example: {len(failing)}")
         recovered = len(failing) - recovery["public"]["incomplete"]
         if recovered:
             for condition in ("control", "feedback"):

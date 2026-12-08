@@ -147,9 +147,15 @@ python3 benchmarks/compare_aider.py --feedback-pairs 3 --model qwen2.5-coder:7b
 
 the repair request follows the test output. when localmodel tries to finish with the target unchanged, it reads the file and gives the model one more opportunity to edit. a second unchanged answer is recorded as `unchanged`. each trial reports file changes separately from test scores.
 
-the same suite can run from the manual **real model feedback benchmark** workflow on github actions. each pair gets its own cpu runner and a 30-minute limit per attempt. the workflow preserves alternating revision order and uploads a report, patches, and logs for each pair. the local command uses a five-minute limit per attempt. use `--allow-cpu` and `--timeout 1800` to run with the hosted time limit locally.
+the **real model feedback benchmark** workflow runs each pair on its own hosted cpu runner and uploads the report, patches, and logs. a manual run allows 30 minutes per attempt. pushing a commit to a branch under `bench/run-reviewed/` runs the same suite with the local five-minute limit. each new branch or update starts one run.
 
 this runs nine localmodel sessions on the historical `context-budget` issue. for each pair, the model writes one draft. two new sessions then revise identical copies with the same request and time limit. the feedback session also sees the python check for `excerpt("café", 0) == ""` and its actual output on that draft. the control session receives only the revision request. the runner alternates which revision goes first. use `--tool aider --aider /path/to/aider` to run the same experiment with aider.
+
+to test a retry on a patch the model already wrote, pass its saved `focus.py`. the runner copies the file, records its sha256, and grades it once. each pair uses two fresh sessions with that same starting file and the same time limit. only the feedback session receives the new public test output. private test results stay in the report and logs.
+
+```bash
+python3 benchmarks/compare_aider.py --feedback-pairs 1 --replay-draft /path/to/focus.py --model qwen2.5-coder:7b
+```
 
 the runner reinserts each valid submission into the historical launcher and executes the public example inside a fresh bubblewrap sandbox. it grades the patch separately with the two original private tests. `report.json` records the starting file hash, public result and private score for each attempt. `pair_outcomes` counts pairs where both revisions passed, only the control passed, only the feedback revision passed, or neither passed. `failed_example_drafts` shows how often each revision fixed an observed public failure and passed private grading. an interrupted client or an ungradable initial draft makes the pair incomplete. each attempt directory keeps its submitted file and public output when available. three pairs are a small sample on one issue.
 
