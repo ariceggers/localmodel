@@ -232,12 +232,13 @@ class ReviewTests(unittest.TestCase):
             observed.append(path.read_text().split()[-1])
             return {"state": "done", "exit_code": int(observed[-1] != "4"), "output": "got " + observed[-1]}
 
-        replies = ["def value():\n    return 3", "def value():\n    return 4"]
+        replies = ["def value():\n    return 3", "The saved result is one too small.", "def value():\n    return 4"]
         with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", side_effect=replies) as chat:
             shell.return_value.action.side_effect = check
             app.workspace_request("model", self.root, None, memory,
                                   '/repair --check "python3 check.py" "small file.py" correct value')
         self.assertEqual(observed, ["2", "3", "4"])
+        self.assertIn("one too small", chat.call_args_list[2].args[1][-1]["content"])
         self.assertIn("got 3", chat.call_args_list[1].args[1][-1]["content"])
         self.assertEqual(memory.last_trace["outcome"], "verified")
         checks = [e["passed"] for e in memory.last_trace["events"] if e.get("event") == "repair check"]
@@ -248,7 +249,8 @@ class ReviewTests(unittest.TestCase):
         path = self.work / "sample.py"
         original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
         path.write_text(original)
-        replies = ["def one():\n    return 4"] + ['{"edits":[{"before":"other function","code":"pass"}]}'] * 3
+        bad = '{"edits":[{"before":"other function","code":"pass"}]}'
+        replies = ["def one():\n    return 4", bad, "Find the right anchor.", bad, "Find the right anchor.", bad]
         trace = []
         with patch.object(app, "chat", side_effect=replies):
             result = app.checked_repair("model", self.root, app.Conversation(), path.name, "repair one and Two.value",
