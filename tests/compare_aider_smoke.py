@@ -96,15 +96,15 @@ def main(aider):
                                      for p in calls), [(p["model"], p.get("options")) for p in calls]
                 print(f"{tool}: same model parameters; reference patch passed")
             folder = Path(temp) / "paired"
-            subprocess.run([sys.executable, str(bench["SCRIPT"]), "--feedback-pairs", "2",
+            subprocess.run([sys.executable, str(bench["SCRIPT"]), "--feedback-pairs", "2", "--pair-start", "2",
                             "--aider", "/no-such-aider", "--output", str(folder)], check=True)
             report = json.loads((folder / "report.json").read_text())
             trials = report["trials"]
-            assert [t["condition"] for t in trials] == ["draft", "control", "feedback", "draft", "feedback", "control"]
-            assert [t["public_passed"] for t in trials] == [False, False, True, False, True, False]
+            assert [t["condition"] for t in trials] == ["draft", "feedback", "control", "draft", "control", "feedback"]
+            assert [t["public_passed"] for t in trials] == [False, True, False, False, False, True]
             assert report["pair_outcomes"] == {"both": 0, "control_only": 0, "feedback_only": 1, "neither": 1, "incomplete": 0}
             recovery = report["failed_example_drafts"]
-            assert recovery["pairs"] == [1, 2] and recovery["public"]["feedback_only"] == 2
+            assert recovery["pairs"] == [2, 3] and recovery["public"]["feedback_only"] == 2
             assert recovery["private"] == report["pair_outcomes"]
             assert len(revision_prompts) == len(trials)
             for entry, prompt in zip(trials, revision_prompts):
