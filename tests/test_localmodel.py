@@ -925,6 +925,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(fresh.read_text(), "external")
         self.assertEqual(list(self.work.glob(".localmodel-*")), [])
 
+    def test_create_without_hard_links_still_respects_a_competing_file(self):
+        with patch.object(app.os, "link", side_effect=OSError(app.errno.EOPNOTSUPP, "unsupported")):
+            self.tool("write", "notes", text="winner")
+            with self.assertRaises(app.FileChanged):
+                app.write_text(self.root, "notes", "second writer", None)
+        self.assertEqual((self.work / "notes").read_text(), "winner")
+        self.assertEqual(list(self.work.glob(".localmodel-*")), [])
+
     def test_boundary_on_every_path(self):
         outside = Path(self.temp.name) / "outside"
         outside.write_text("keep")

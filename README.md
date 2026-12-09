@@ -106,6 +106,8 @@ the assistant can list, search, read, write, edit, rename, and delete files unde
 
 the `write` tool can create a file directly. to replace an existing file, the model must have seen its complete contents in the current request, through a read, a previous write, or the numbered source supplied for a repair. for a paged read, it follows each `next_offset` through the end. the harness checks the contents again before saving. if another editor changed the file, the model gets a fresh read location and the conflict appears in `/trace`. the `edit` tool can still replace a unique block in a larger file.
 
+localmodel serializes its own replacements and checks the destination immediately before renaming the prepared file. other programs that write during that final check and rename can still race with it. new file creation atomically reserves the name.
+
 an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. after two mismatches on the same file, the model must read it again before editing or overwriting it. if it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
 
 to verify a repair with a project test, quote the command and any path containing spaces.
@@ -245,6 +247,12 @@ to check real model operations through a compatible server, pass a model id that
 
 ```bash
 python3 tests/live_checked_repair.py qwen2.5-coder:7b --base http://127.0.0.1:11434/v1
+```
+
+to test competing edits, run the following against the same server. it changes a file after the model reads it and checks whether the model preserves both edits.
+
+```bash
+python3 tests/live_stale_write.py qwen2.5-coder:7b
 ```
 
 ## cut a release
