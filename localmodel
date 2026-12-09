@@ -1838,9 +1838,9 @@ def recover_syntax_edit(model, root, repair, old, request, error, usage, trace):
         return False
 
 
-def checked_repair(model, root, memory, path, request, check, trace, usage, *, check_source=""):
+def checked_repair(model, root, memory, path, request, check, trace, usage, *, check_source="", user_request=None):
     """Run the supplied check on disk before editing and after each saved candidate."""
-    memory.add("user", f"Repair {path!r}. {request}")
+    memory.add("user", user_request or f"Repair {path!r}. {request}")
     original = repair_digest(root, path)
     guidance = project_instructions(root)
 
@@ -1849,13 +1849,19 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
         if expected is not None and before != expected:
             trace.append({"event": "repair conflict", "path": path, "reason": "target changed before check"})
             return False, "The target changed before the check could run.", None
+        stage = "original file" if before == original else "saved edit"
+        label = f"Workspace check for {path!r} ({stage})"
+        memory.add("assistant", f"{label}: result pending.")
+        trace.append({"event": "repair check started", "path": path, "stage": stage})
         passed, output = check()
         if repair_digest(root, path) != before:
             before = None
             passed, output = False, "The target changed while the check ran.\n" + output
         output = excerpt(terminal_text(output), 2400)
-        trace.append({"event": "repair check", "passed": passed, "output": output})
-        print(f"  [check] {'passed' if passed else 'failed'}", flush=True)
+        status = "passed" if passed else "failed"
+        memory.add("user", f"{label}: {status}. Recorded output:\n{output}")
+        trace.append({"event": "repair check", "path": path, "stage": stage, "passed": passed, "output": output})
+        print(f"  [check] {status}", flush=True)
         if not passed:
             print(output, flush=True)
         return passed, output, before
@@ -2028,7 +2034,8 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
                             verifier.action({"action": "stop", "job": result["job"]})
                             return False, "Check timed out after 60 seconds.\n" + result["output"]
                         return result["exit_code"] == 0, f"Exit {result['exit_code']}\n" + result["output"]
-                    outcome = checked_repair(model, root, memory, repair_file, instruction, check, events, usage)
+                    outcome = checked_repair(model, root, memory, repair_file, instruction, check, events, usage,
+                                             user_request=prompt)
                 return
             instruction = stream.read().strip()
             if not repair_file or not instruction:

@@ -256,6 +256,8 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(memory.last_trace["outcome"], "verified")
         checks = [e["passed"] for e in memory.last_trace["events"] if e.get("event") == "repair check"]
         self.assertEqual(checks, [False, False, True])
+        self.assertIn("got 4", memory.messages[-2]["content"])
+        self.assertIn("passed", memory.messages[-2]["content"])
         shell.return_value.close.assert_called_once()
 
     def test_checked_repair_keeps_valid_scoped_edits_and_retries_rejected_regions(self):
@@ -385,7 +387,8 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "changed\n")
         stops = [call.args[0] for call in shell.return_value.action.call_args_list if call.args[0]["action"] == "stop"]
         self.assertEqual(stops, [{"action": "stop", "job": 22}] * 2)
-        self.assertIn("timed out", memory.last_trace["events"][0]["output"])
+        first_check = next(e for e in memory.last_trace["events"] if e.get("event") == "repair check")
+        self.assertIn("timed out", first_check["output"])
 
     def test_repair_retries_an_explanation_with_the_current_file_then_saves(self):
         source = self.work / "small file.py"
@@ -1142,6 +1145,41 @@ class LaunchTests(unittest.TestCase):
         with app.session("latest") as memory:
             self.assertEqual(memory.last_trace["events"], [{"action": "list", "path": "."}])
             self.assertEqual(memory.last_trace["outcome"], "failed: disconnected")
+
+    def test_resume_after_process_dies_during_repair_check(self):
+        target = self.work / "limit.txt"
+        target.write_text("2\n")
+        request = '/repair --check "python3 check_limit.py" limit.txt raise the limit'
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def check(call, wait):
+                    if target.read_text() == "4\n":
+                        os._exit(42)
+                    return {"state": "exited", "exit_code": 1, "output": "expected four, got two"}
+                with patch.object(app, "ShellSession") as shell:
+                    shell.return_value.action.side_effect = check
+                    self.replies = iter([{"edits": [{"start": 1, "end": 1, "text": "4"}]}])
+                    self.launch("--model", self.model, prompts=[request])
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 42)
+        self.assertEqual(target.read_text(), "4\n")
+        target.write_text("changed while offline\n")
+        with patch.object(app, "ShellSession", side_effect=AssertionError("check replayed on resume")):
+            self.replies = iter([{"answer": "ok"}])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.launch("--resume", prompts=["/trace", "what happened?", "/exit"])
+        self.assertIn("Outcome: completion unconfirmed", out.getvalue())
+        self.assertIn("repair check started path='limit.txt' stage='saved edit'", out.getvalue())
+        history = [m["content"] for m in self.messages[-1][1:-1]]
+        self.assertIn(request, history)
+        self.assertIn("expected four, got two", history[-2])
+        self.assertIn("saved edit", history[-1])
+        self.assertIn("pending", history[-1])
+        self.assertIn("no shell tool", self.messages[-1][0]["content"])
+        self.assertEqual(target.read_text(), "changed while offline\n")
 
     def test_compact_then_resume_keeps_transcript_and_restores_model(self):
         self.replies = iter([{"answer": "Checking package paths."}, {"answer": "Remember the cobalt package."}])

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retain the command, check output, and pending verification in the model-visible history of a checked repair, including after an interrupted session.
+
 - Open a saved session or start isolated Bash without loading a model. The first model request runs the readiness check.
 
 - Limit checked repair retries to implicated functions and unresolved proposals when the failure identifies a function. Stop if the checked file changes outside the scoped edit.

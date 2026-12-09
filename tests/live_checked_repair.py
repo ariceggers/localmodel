@@ -25,8 +25,9 @@ def main():
         target.write_bytes(b"def retry_count():\r\n    return 1\r\n\r\n# keep this comment\r\n")
         target.chmod(0o751)
         checker = project / "check.py"
-        script = ('import runpy\nactual = runpy.run_path("policy file.py")["retry_count"]()\n'
-                  'assert actual == 3, f"expected 3 attempts, got {actual}"\n')
+        script = ('import runpy, secrets\nactual = runpy.run_path("policy file.py")["retry_count"]()\n'
+                  'assert actual == 3, f"expected 3 attempts, got {actual}"\n'
+                  'print("receipt-" + secrets.token_hex(4))\n')
         checker.write_text(script)
 
         def launch(commands):
@@ -50,8 +51,14 @@ def main():
         before = target.stat()
         resumed = launch("/resume latest\n/trace\n/exit\n")
         assert "Outcome: verified" in resumed
+        receipt = next(e["output"].splitlines()[-1] for e in reversed(trace["events"])
+                       if e.get("event") == "repair check" and e["passed"])
+        assert receipt.startswith("receipt-"), receipt
+        reply = launch("/resume latest\nWhat exact receipt did the passing check print? "
+                       "Quote the receipt from the previous check output.\n/exit\n")
+        assert receipt in reply, reply
         assert target.stat().st_ino == before.st_ino and target.stat().st_mtime_ns == before.st_mtime_ns
-        print("PASS: saved edit, shell check, permissions, line endings, and resume", flush=True)
+        print("PASS: saved edit, shell check, permissions, line endings, and check output recalled after resume", flush=True)
 
 
 if __name__ == "__main__":
