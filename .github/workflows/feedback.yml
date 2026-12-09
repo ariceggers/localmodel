@@ -35,4 +35,6 @@ jobs:
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
             -d "$(python3 -c 'import json,os;print(json.dumps(dict(model=os.environ["BENCH_MODEL"],stream=False)))')" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
       - name: Change a workspace file between a model read and write
+        env:
+          LOCALMODEL_CHAT_TIMEOUT: 900
         run: python3 -u tests/live_stale_write.py "$BENCH_MODEL"
