@@ -212,6 +212,8 @@ if a request fails after a file write, the error names the last file written. th
 
 if the model sends an empty reply immediately after a successful `write` or `edit`, localmodel asks once for a plain-text status report. it supplies the original request, recent tool records, and the saved operation, all excerpted to fit. tools are disabled for that report. `/trace` shows the recovery attempt. a second empty reply or a tool request ends the turn with an error.
 
+after a successful `read`, an empty server reply gets one retry per tool loop. the retry uses the recorded read and the current permissions. it asks for the next json action in the prompt and leaves server-side json formatting off for that call. `/trace` includes the server’s finish reason when available.
+
 each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private jsonl file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. files are grouped by the project's absolute path. they contain plaintext project excerpts and command output. one terminal can write a given session at a time. after a process is killed, resume and enter `/trace` to see the last recorded operations. an unfinished request shows `completion unconfirmed`. resuming does not replay its commands.
 
 before each chat step, including after a tool result, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, it reports compaction and asks the local model to summarize older messages. the chat continues with those notes, recent messages, and the active request. long individual messages can be excerpted for inference. the full transcript stays on disk. summaries can miss details.
