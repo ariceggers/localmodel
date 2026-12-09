@@ -75,6 +75,8 @@ the cli also accepts `-m/--model`, `--test-only`, `--shell`, `--sessions`, `--re
 
 after switching, type `/models` and copy the exact server model id into `/model id`. with a single advertised model, an ordinary request selects it automatically. set `LOCALMODEL_API_KEY` in your terminal if your compatible server requires a bearer token. the selected endpoint receives the conversation, file excerpts, and tool results. a resumed session restores its recorded backend and model.
 
+both backends wait up to 300 seconds for a model response by default. for slow cpu inference, start with `LOCALMODEL_CHAT_TIMEOUT=900 localmodel` to allow 15 minutes per model request.
+
 ## storage
 
 | data | default location |

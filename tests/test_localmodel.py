@@ -712,6 +712,23 @@ send(id=msg["id"], result={"content": [], "structuredContent": {"answer": 42}})
 
 
 class BackendTests(unittest.TestCase):
+    def test_chat_timeout_is_configurable_for_both_backends(self):
+        with patch.dict(os.environ, {"LOCALMODEL_CHAT_TIMEOUT": "900"}), \
+                patch.object(app.http.client, "HTTPConnection") as transport:
+            transport.return_value.getresponse.side_effect = TimeoutError()
+            for endpoint in ("chat", "chat/completions"):
+                with self.subTest(endpoint=endpoint), self.assertRaisesRegex(app.LauncherError, "900 seconds"):
+                    app.api(endpoint, {})
+                self.assertEqual(transport.call_args.kwargs["timeout"], 900)
+                transport.return_value.close.assert_called()
+            with self.assertRaises(TimeoutError):
+                app.api("version", timeout=2)
+            self.assertEqual(transport.call_args.kwargs["timeout"], 2)
+        for setting in ("0", "bad"):
+            with patch.dict(os.environ, {"LOCALMODEL_CHAT_TIMEOUT": setting}), \
+                    self.assertRaisesRegex(app.LauncherError, "LOCALMODEL_CHAT_TIMEOUT"):
+                app.api("chat", {})
+
     def test_json_mode_falls_back_only_on_explicit_format_rejection(self):
         model = app.ServerModel("http://127.0.0.1:1234/v1", "format-test")
         reply = {"choices": [{"message": {"content": '{"answer":"ok"}'}}]}

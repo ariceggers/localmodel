@@ -41,7 +41,8 @@ def main():
                                          "Keep all other lines and the final newline.", trace=trace)
         finally:
             os.close(root)
-        print(trace, flush=True)
+            print(trace, flush=True)
+            print("File after trial:", repr(path.read_text()) if path.exists() else "(removed)", flush=True)
         assert changed and answer is not None, trace
         assert any(e.get("action") == "write" and e.get("read_required") for e in trace), trace
         assert path.read_text() == f"limit=2\n{owner}\n", path.read_text()
