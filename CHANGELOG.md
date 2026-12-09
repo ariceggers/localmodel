@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report the last completed file write when a later step fails. Keep the failure and the recorded write available after resume.
+
 - Allow longer inference waits with `LOCALMODEL_CHAT_TIMEOUT`. A timed-out chat request reports the active timeout.
 
 - Require a current, complete view before the file tool replaces an existing file. Preserve competing file creations and recheck existing files before publishing an edit.

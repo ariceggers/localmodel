@@ -1249,6 +1249,23 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(memory.last_trace["events"], [{"action": "list", "path": "."}])
             self.assertEqual(memory.last_trace["outcome"], "failed: disconnected")
 
+    def test_empty_final_reply_reports_the_saved_write_at_the_prompt_and_on_resume(self):
+        (self.work / "other").write_text("keep")
+        replies = iter(['{"action":"write","path":"settings.txt","text":"limit=2\\n"}',
+                       '{"action":"write","path":"other","text":"overwrite"}', ""])
+        def server(endpoint, payload, *, base):
+            content = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+            return {"choices": [{"message": {"content": content}}]}
+        with patch.object(app, "api", side_effect=server), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch(prompts=["/backend lmstudio", "/model test", "save the limit", "/exit"])
+        self.assertEqual((self.work / "settings.txt").read_text(), "limit=2\n")
+        self.assertEqual((self.work / "other").read_text(), "keep")
+        self.assertIn("empty assistant message", out.getvalue())
+        self.assertIn("Last completed file write: 'settings.txt'", out.getvalue())
+        with app.session("latest") as memory:
+            self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
+            self.assertIn("Last completed file write", memory.messages[-1]["content"])
+
     def test_resume_after_process_dies_during_repair_check(self):
         target = self.work / "limit.txt"
         target.write_text("2\n")

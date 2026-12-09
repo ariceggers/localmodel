@@ -2157,6 +2157,13 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
             outcome = "unchanged"
     except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
         outcome = f"failed: {exc}"
+        last_write = next((event for event in reversed(events)
+                           if event.get("action") in ("edit", "write", "submit") and "error" not in event), None)
+        if last_write is not None:
+            message = f"{exc} Last completed file write: {last_write['path']!r}. Inspect /diff and /trace."
+            outcome = f"failed: {message}"
+            memory.add("user", "Request stopped. " + message)
+            raise LauncherError(message) from exc
         raise
     finally:
         memory.record({"kind": "trace", "request": label, "outcome": outcome,
