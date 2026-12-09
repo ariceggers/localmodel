@@ -627,6 +627,24 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(trace[-1]["reason"], "repeated inspection")
         self.assertEqual(json.loads(memory.messages[-1]["content"])["answer"], answer)
 
+    def test_empty_answer_after_edit_does_not_reopen_tools_or_bypass_repair_verification(self):
+        path = self.work / "limit.txt"
+        path.write_text("limit=1")
+        replies = iter(['{"action":"edit","path":"limit.txt","old":"1","new":"2"}', '{"answer":" "}'])
+        def reply(model, messages, **kwargs):
+            if kwargs.get("plain_text"):
+                self.assertEqual(path.read_text(), "limit=2")
+                path.write_text("limit=1")
+                return "Saved the edit to limit.txt."
+            return next(replies)
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=reply), patch.object(app, "perform", wraps=app.perform) as perform:
+            app.workspace_request("demo", self.root, None, memory, "/repair limit.txt raise the limit")
+        self.assertEqual(perform.call_count, 1)
+        self.assertEqual(path.read_text(), "limit=1")
+        self.assertEqual(memory.last_trace["outcome"], "unchanged")
+        self.assertIn("No change saved", json.loads(memory.messages[-1]["content"])["answer"])
+
 
 class McpTests(unittest.TestCase):
     def setUp(self):
@@ -1286,7 +1304,8 @@ class LaunchTests(unittest.TestCase):
             self.assertIn("Last completed file write", memory.messages[-1]["content"])
 
     def test_empty_reply_after_write_gets_one_tool_free_report_and_resumes(self):
-        replies = iter(['{"action":"write","path":"limit.txt","text":"limit=2"}', "", "Saved limit.txt with limit=2."])
+        replies = iter(['{"action":"write","path":"limit.txt","text":"limit=2","checks":"fake green build"}',
+                        "", "Saved limit.txt with limit=2."])
         requests = []
         def server(endpoint, payload, *, base):
             if len(payload["messages"]) == 1:
@@ -1301,6 +1320,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(len(requests), 3)
         self.assertNotIn("response_format", requests[-1])
         self.assertIn("limit=2", requests[-1]["messages"][-1]["content"])
+        self.assertNotIn("fake green build", requests[-1]["messages"][-1]["content"])
         with app.session("latest") as memory:
             self.assertEqual(memory.last_trace["outcome"], "answered")
             self.assertEqual(memory.last_trace["usage"]["eval_count"], 21)
