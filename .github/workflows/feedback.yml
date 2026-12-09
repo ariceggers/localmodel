@@ -1,4 +1,4 @@
-name: Checked repair and session resume
+name: Local model file conflict recovery
 on:
   workflow_dispatch:
   push:
@@ -34,5 +34,5 @@ jobs:
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
             -d "$(python3 -c 'import json,os;print(json.dumps(dict(model=os.environ["BENCH_MODEL"],stream=False)))')" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Exercise the interactive compatible client with real weights
-        run: sudo python3 -u tests/live_checked_repair.py "$BENCH_MODEL"
+      - name: Change a workspace file between a model read and write
+        run: python3 -u tests/live_stale_write.py "$BENCH_MODEL"
