@@ -318,6 +318,25 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "# change from another process\n")
         self.assertFalse(trace[-1]["passed"])
 
+    def test_paged_repair_cannot_claim_an_external_write(self):
+        path = self.work / "large.txt"
+        baseline = "a" * 70000
+        for response in ({"answer": "finished"}, {"action": "write", "path": path.name, "text": "stale replacement"}):
+            with self.subTest(response=response):
+                path.write_text(baseline)
+                def reply(*args, **kwargs):
+                    path.write_text("saved in another terminal")
+                    return json.dumps(response)
+                trace = []
+                with patch.object(app, "chat", side_effect=reply) as chat:
+                    result = app.checked_repair("model", self.root, app.Conversation(), path.name, "change the file",
+                                                lambda: (path.read_text() != baseline, ""), trace, {})
+                self.assertEqual(result, "unverified")
+                self.assertEqual(sum(e.get("event") == "repair check" for e in trace), 1)
+                self.assertEqual(trace[-1]["event"], "repair conflict")
+                self.assertEqual(chat.call_count, 1)
+                self.assertEqual(path.read_text(), "saved in another terminal")
+
     def test_checked_repair_scopes_requirements_and_indents_method_edits(self):
         source = self.work / "units.py"
         source.write_bytes(b"def total(n):\r\n    return n\r\n\r\nclass Meter:\r\n    def reset(self, n):\r\n        self.n = n\r\n")

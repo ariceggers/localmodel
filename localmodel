@@ -663,14 +663,14 @@ class RepeatedSyntaxError(LauncherError):
 
 
 class RepairTarget:
-    def __init__(self, path):
+    def __init__(self, path, *, expected_digest=None):
         self.path = str(Path(path))
         self.snapshot = None
         self.lines = {}
         self.last_miss = None
         self.misses = 0
         self.submit_source = None
-        self.saved_digest = None
+        self.expected_digest = expected_digest
         self.rejections = Counter()
 
     def note_rejection(self, candidate, reason):
@@ -862,9 +862,9 @@ def perform(root, call, *, repair=None):
                 except (RecursionError, OverflowError, ValueError) as exc:
                     raise ValueError(f"No change saved. Python syntax check failed: {exc}") from exc
             write_text(fd, name, candidate)
-            if action == "submit":
-                repair.saved_digest = hashlib.sha256(candidate.encode()).digest()
             if repair is not None:
+                if repair.expected_digest is not None:
+                    repair.expected_digest = hashlib.sha256(candidate.encode()).digest()
                 return {"ok": True, "changed": True}
         elif action == "mkdir":
             os.mkdir(name, dir_fd=fd)
@@ -1506,9 +1506,13 @@ def repair_digest(root, path):
     return digest.digest()
 
 
-def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None, usage=None, mcp=None, repair_file=None, target_only=False):
+def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None, usage=None, mcp=None, repair_file=None, checked_target=None):
+    repair = checked_target
+    if checked_target is not None:
+        repair_file = checked_target.path
+    elif repair_file is not None:
+        repair = RepairTarget(repair_file)
     original = repair_digest(root, repair_file) if repair_file is not None else None
-    repair = RepairTarget(repair_file) if repair_file is not None else None
     retried = False
     memory.add("user", prompt)
     system = system_message(shell, memory.resumed, root, mcp, read_only)
@@ -1566,10 +1570,12 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                     memory.add("assistant", json.dumps({"answer": answer}))
                 print("\n" + terminal_text(answer))
                 return answer
-            if target_only and call["action"] not in ("read", "list", "search"):
+            if checked_target is not None and call["action"] not in ("read", "list", "search"):
                 if (call["action"] not in ("edit", "write", "submit") or not isinstance(call.get("path"), str)
                         or str(Path(call["path"])) != repair.path):
                     raise ValueError(f"This checked repair can only edit {repair.path!r}.")
+                if repair_digest(root, repair.path) != repair.expected_digest:
+                    raise LauncherError("The target changed before the paged edit could be applied.")
             if read_only:
                 if call["action"] not in ("read", "list", "search"):
                     raise ValueError("This request only allows read, list, or search.")
@@ -1816,10 +1822,13 @@ def recover_syntax_edit(model, root, repair, old, request, error, usage, trace):
                                diagnostic, project_instructions(root), usage)
         if not edits:
             return False
-        target = RepairTarget(repair.path)
+        if repair.expected_digest is not None and hashlib.sha256(source.encode()).digest() != repair.expected_digest:
+            raise LauncherError("The target changed before the syntax recovery edit.")
+        target = RepairTarget(repair.path, expected_digest=repair.expected_digest)
         target.submit_source = source
         call = {"action": "submit", "path": repair.path, "edits": edits}
         result = perform(root, call, repair=target)
+        repair.expected_digest = target.expected_digest
         if trace is not None:
             trace.append(tool_event(call, result))
         return bool(result.get("changed"))
@@ -1837,10 +1846,13 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
 
     def observe(expected=None):
         before = repair_digest(root, path)
+        if expected is not None and before != expected:
+            trace.append({"event": "repair conflict", "path": path, "reason": "target changed before check"})
+            return False, "The target changed before the check could run.", None
         passed, output = check()
-        if repair_digest(root, path) != before or (expected is not None and before != expected):
+        if repair_digest(root, path) != before:
             before = None
-            passed, output = False, "The repair target changed outside the proposed edit.\n" + output
+            passed, output = False, "The target changed while the check ran.\n" + output
         output = excerpt(terminal_text(output), 2400)
         trace.append({"event": "repair check", "passed": passed, "output": output})
         print(f"  [check] {'passed' if passed else 'failed'}", flush=True)
@@ -1856,7 +1868,7 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
     for attempt in range(1, 4):
         if checked_digest is None:
             break
-        saved_digest = None
+        target = RepairTarget(path, expected_digest=checked_digest)
         try:
             with parent_fd(root, path) as (fd, filename), open_text(fd, filename) as file:
                 source = file.read(65537)
@@ -1865,6 +1877,7 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                 edits = []
                 lines = list(io.StringIO(source, newline=""))
                 if hashlib.sha256(source.encode()).digest() != checked_digest:
+                    trace.append({"event": "repair conflict", "path": path, "reason": "target changed before proposal"})
                     checked_digest = None
                     break
                 regions = repair_regions(path, source, request, diagnostic, accepted | rejected.keys())
@@ -1902,10 +1915,10 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                 accepted.clear()
                 try:
                     run_turn(model, root, None, memory, request + "\nLatest check output:\n" + diagnostic + error,
-                             trace=trace, usage=usage, repair_file=path, target_only=True)
+                             trace=trace, usage=usage, checked_target=target)
                 except LauncherError as exc:
                     trace.append({"event": "paged repair stopped", "error": str(exc)})
-                    if repair_digest(root, path) == original:
+                    if target.expected_digest == original and repair_digest(root, path) == original:
                         raise
             else:
                 if not edits:
@@ -1917,7 +1930,6 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                             verified = True
                             break
                     raise ValueError("The proposal contains no changes.")
-                target = RepairTarget(path)
                 target.submit_source = source
                 call = {"action": "submit", "path": path, "edits": edits}
                 result = perform(root, call, repair=target)
@@ -1925,13 +1937,12 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                 if not result.get("changed"):
                     raise ValueError(result.get("error", "The proposal left the target unchanged."))
                 accepted.update(proposed)
-                saved_digest = target.saved_digest
         except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
             error = "\nPrevious proposal rejected: " + excerpt(str(exc), 400)
             print(terminal_text(error.strip()), flush=True)
             trace.append({"event": "repair proposal rejected", "attempt": attempt, "error": error.strip()})
             continue
-        passed, diagnostic, checked_digest = observe(saved_digest)
+        passed, diagnostic, checked_digest = observe(target.expected_digest)
         error = ""
         if passed and not rejected and original != checked_digest == repair_digest(root, path):
             verified = True
