@@ -1,4 +1,4 @@
-name: Gemma end-to-end file conflict recovery
+name: Resume an interrupted two-file repair
 on:
   workflow_dispatch:
   push:
@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: gemma
-            model: hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M
+          - label: coder
+            model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,7 +32,5 @@ jobs:
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
             -d "$(python3 -c 'import json,os;print(json.dumps(dict(model=os.environ["BENCH_MODEL"],stream=False)))')" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Repeat the original file conflict task without fault injection
-        env:
-          LOCALMODEL_CHAT_TIMEOUT: 900
-        run: python3 -u tests/live_stale_write.py "$BENCH_MODEL"
+      - name: Interrupt, reopen the session and grade the completed project
+        run: sudo /usr/bin/python3 -Bu tests/live_resume_repair.py "$BENCH_MODEL"
