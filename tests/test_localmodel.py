@@ -712,6 +712,25 @@ send(id=msg["id"], result={"content": [], "structuredContent": {"answer": 42}})
 
 
 class BackendTests(unittest.TestCase):
+    def test_only_a_completed_generation_without_text_is_recoverable(self):
+        message = {"content": ""}
+        native = {"message": message, "done": True, "done_reason": "length", "eval_count": 17}
+        usage = app.Counter()
+        with patch.object(app, "api", return_value=native), self.assertRaises(app.EmptyReply):
+            app.chat("test", [], usage=usage)
+        self.assertEqual(usage["eval_count"], 17)
+        server = app.ServerModel("http://localhost:1234/v1", "test")
+        for model, result in [
+                ("test", {**native, "done": False}),
+                (server, {"choices": [{"message": message, "finish_reason": "content_filter"}]}),
+                (server, {"choices": [{"message": {**message, "refusal": "declined"}}]}),
+                (server, {"choices": [{"message": {**message, "tool_calls": [{"id": "1"}]}}]}),
+                (server, {"choices": []})]:
+            with self.subTest(result=result), patch.object(app, "api", return_value=result), \
+                    self.assertRaises(app.LauncherError) as stopped:
+                app.chat(model, [])
+            self.assertNotIsInstance(stopped.exception, app.EmptyReply)
+
     def test_chat_timeout_is_configurable_for_both_backends(self):
         with patch.dict(os.environ, {"LOCALMODEL_CHAT_TIMEOUT": "900"}), \
                 patch.object(app.http.client, "HTTPConnection") as transport:
@@ -1248,6 +1267,63 @@ class LaunchTests(unittest.TestCase):
         with app.session("latest") as memory:
             self.assertEqual(memory.last_trace["events"], [{"action": "list", "path": "."}])
             self.assertEqual(memory.last_trace["outcome"], "failed: disconnected")
+
+    def test_empty_final_reply_reports_the_saved_write_at_the_prompt_and_on_resume(self):
+        (self.work / "other").write_text("keep")
+        replies = iter(['{"action":"write","path":"settings.txt","text":"limit=2\\n"}',
+                       '{"action":"write","path":"other","text":"overwrite"}', ""])
+        def server(endpoint, payload, *, base):
+            content = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+            return {"choices": [{"message": {"content": content}}]}
+        with patch.object(app, "api", side_effect=server), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch(prompts=["/backend lmstudio", "/model test", "save the limit", "/exit"])
+        self.assertEqual((self.work / "settings.txt").read_text(), "limit=2\n")
+        self.assertEqual((self.work / "other").read_text(), "keep")
+        self.assertIn("empty assistant message", out.getvalue())
+        self.assertIn("Last completed file write: 'settings.txt'", out.getvalue())
+        with app.session("latest") as memory:
+            self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
+            self.assertIn("Last completed file write", memory.messages[-1]["content"])
+
+    def test_empty_reply_after_write_gets_one_tool_free_report_and_resumes(self):
+        replies = iter(['{"action":"write","path":"limit.txt","text":"limit=2"}', "", "Saved limit.txt with limit=2."])
+        requests = []
+        def server(endpoint, payload, *, base):
+            if len(payload["messages"]) == 1:
+                return {"choices": [{"message": {"content": '{"answer":"ready"}'}}]}
+            requests.append(payload)
+            return {"choices": [{"message": {"content": next(replies)}, "finish_reason": "stop"}],
+                    "usage": {"completion_tokens": 7}}
+        with patch.object(app, "api", side_effect=server), patch.object(app, "perform", wraps=app.perform) as perform:
+            self.launch(prompts=["/backend lmstudio", "/model test", "save the limit", "/exit"])
+        self.assertEqual([c.args[1]["action"] for c in perform.call_args_list], ["write"])
+        self.assertEqual((self.work / "limit.txt").read_text(), "limit=2")
+        self.assertEqual(len(requests), 3)
+        self.assertNotIn("response_format", requests[-1])
+        self.assertIn("limit=2", requests[-1]["messages"][-1]["content"])
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "answered")
+            self.assertEqual(memory.last_trace["usage"]["eval_count"], 21)
+            self.assertEqual(memory.last_trace["events"][-1]["reason"], "empty reply after write")
+            self.assertEqual(json.loads(memory.messages[-1]["content"])["answer"], "Saved limit.txt with limit=2.")
+
+    def test_tool_free_report_rejects_another_tool_or_empty_answer(self):
+        for index, report in enumerate(('{"action":"delete","path":"keep"}', '```json\n{"action":"delete","answer":"ok"}\n```',
+                                        '{"answer":"  "}', "")):
+            name = f"keep{index}"
+            replies = iter([json.dumps({"action": "write", "path": name, "text": "kept"}), "", report])
+            def server(endpoint, payload, *, base):
+                content = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+                return {"choices": [{"message": {"content": content}}]}
+            with self.subTest(report=report), patch.object(app, "api", side_effect=server), \
+                    patch.object(app, "perform", wraps=app.perform) as perform:
+                self.launch(prompts=["/backend lmstudio", "/model test", "save the file", "/exit"])
+                self.assertIsNone(next(replies, None))
+                self.assertEqual(perform.call_count, 1)
+                self.assertEqual((self.work / name).read_text(), "kept")
+                with app.session("latest") as memory:
+                    self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
+                    self.assertIn(name, memory.last_trace["outcome"])
 
     def test_resume_after_process_dies_during_repair_check(self):
         target = self.work / "limit.txt"
