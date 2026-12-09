@@ -1463,6 +1463,26 @@ class LaunchTests(unittest.TestCase):
             self.launch("--resume")
         self.assertFalse(app.session_paths(app.sessions_dir()))
 
+    def test_empty_auto_compaction_keeps_excerpts_and_the_current_request_on_resume(self):
+        request = "Keep the existing command-line flags."
+        recent = "Tool result: updated config.py"
+        system = {"role": "system", "content": app.SYSTEM}
+        trace = []
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            memory.add("user", request)
+            for _ in range(6):
+                memory.add("assistant", "Read config.py. " + "long " * 900)
+            memory.add("user", recent)
+            with patch.object(app, "chat", side_effect=app.EmptyReply("length")):
+                messages = memory.context(self.model, system, active_prompt=request, trace=trace)
+            self.assertTrue(any(e.get("used_fallback") for e in trace))
+            self.assertIn(request, str(messages))
+            self.assertLessEqual(sum(len(m["content"].encode()) + 32 for m in messages), app.PROMPT_BYTES)
+        with app.session("latest") as resumed:
+            self.assertIn("config.py", resumed.summary)
+            self.assertEqual(resumed.messages[-1]["content"], recent)
+
     def test_session_listing_is_offline(self):
         with patch.object(app.shutil, "which", return_value=None):
             self.launch("--sessions")
