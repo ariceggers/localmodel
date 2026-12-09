@@ -670,6 +670,7 @@ class RepairTarget:
         self.last_miss = None
         self.misses = 0
         self.submit_source = None
+        self.saved_digest = None
         self.rejections = Counter()
 
     def note_rejection(self, candidate, reason):
@@ -861,6 +862,8 @@ def perform(root, call, *, repair=None):
                 except (RecursionError, OverflowError, ValueError) as exc:
                     raise ValueError(f"No change saved. Python syntax check failed: {exc}") from exc
             write_text(fd, name, candidate)
+            if action == "submit":
+                repair.saved_digest = hashlib.sha256(candidate.encode()).digest()
             if repair is not None:
                 return {"ok": True, "changed": True}
         elif action == "mkdir":
@@ -1631,7 +1634,43 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     return None
 
 
-def repair_regions(path, source, request, diagnostic):
+def checked_symbols(path, regions, diagnostic, check_source=""):
+    """Identify named definitions from target-file frames and calls shown by the check."""
+    names = {name for name, _, _ in regions if name}
+    if not names:
+        return set()
+    matches = set()
+    snippets = [check_source] if check_source else []
+    target = os.path.normpath(path)
+    lines = diagnostic.splitlines()
+    for i, line in enumerate(lines):
+        frame = re.fullmatch(r'\s*File "([^"]+)", line (\d+), in (\S+)', line)
+        if not frame:
+            continue
+        if os.path.normpath(frame[1]) in (target, os.path.join("/workspace", target)):
+            number = int(frame[2])
+            matches.update(name for name, start, end in regions if name and start <= number <= end
+                           and name.rsplit(".", 1)[-1] == frame[3])
+        if i + 1 < len(lines) and lines[i + 1].startswith((" ", "\t")):
+            snippets.append(lines[i + 1].strip())
+    for snippet in snippets:
+        try:
+            nodes = ast.walk(ast.parse(snippet))
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for node in nodes:
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id in names:
+                    matches.add(func.id)
+                elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                    full_name = func.value.id + "." + func.attr
+                    if full_name in names:
+                        matches.add(full_name)
+    return matches
+
+
+def repair_regions(path, source, request, diagnostic, previous=()):
     """Use named Python definitions when the request or a traceback identifies them."""
     lines = list(io.StringIO(source, newline=""))
     if path.endswith(".py"):
@@ -1646,10 +1685,10 @@ def repair_regions(path, source, request, diagnostic):
                                  if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 functions.append((node.name, node))
-        frames = set(re.findall(r'(?m)^\s*File "[^"\n]+", line \d+, in (\w+)', diagnostic))
-        selected = [(name, node.lineno, node.end_lineno) for name, node in functions
-                    if re.search(r"(?<!\w)" + re.escape(name) + r"s?(?!\w)", request, re.I)
-                    or (node.name in frames and sum(f.name == node.name for _, f in functions) == 1)]
+        regions = [(name, node.lineno, node.end_lineno) for name, node in functions]
+        implicated = checked_symbols(path, regions, diagnostic)
+        selected = [(name, start, end) for name, start, end in regions if name in previous or name in implicated
+                    or re.search(r"(?<!\w)" + re.escape(name) + r"s?(?!\w)", request, re.I)]
         if selected and len(selected) <= 4:
             return sorted(selected, key=lambda row: row[1])
     return [(None, 1, len(lines))]
@@ -1796,11 +1835,12 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
     original = repair_digest(root, path)
     guidance = project_instructions(root)
 
-    def observe():
+    def observe(expected=None):
         before = repair_digest(root, path)
         passed, output = check()
-        if repair_digest(root, path) != before:
-            passed, output = False, "The target changed while the check ran.\n" + output
+        if repair_digest(root, path) != before or (expected is not None and before != expected):
+            before = None
+            passed, output = False, "The repair target changed outside the proposed edit.\n" + output
         output = excerpt(terminal_text(output), 2400)
         trace.append({"event": "repair check", "passed": passed, "output": output})
         print(f"  [check] {'passed' if passed else 'failed'}", flush=True)
@@ -1808,11 +1848,15 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
             print(output, flush=True)
         return passed, output, before
 
-    passed, diagnostic, _ = observe()
+    passed, diagnostic, checked_digest = observe(original)
+    accepted = set()
     error = ""
     rejected = {}
     verified = False
     for attempt in range(1, 4):
+        if checked_digest is None:
+            break
+        saved_digest = None
         try:
             with parent_fd(root, path) as (fd, filename), open_text(fd, filename) as file:
                 source = file.read(65537)
@@ -1820,17 +1864,21 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
             if source and len(source) <= 65536:
                 edits = []
                 lines = list(io.StringIO(source, newline=""))
-                regions = repair_regions(path, source, request, diagnostic)
-                frames = set(re.findall(r'(?m)^\s*File "[^"\n]+", line \d+, in (\w+)', diagnostic))
-                matched_frames = {name.rsplit(".", 1)[-1] for name, _, _ in regions if name} & frames
-                pending = set(rejected) if passed else set()
+                if hashlib.sha256(source.encode()).digest() != checked_digest:
+                    checked_digest = None
+                    break
+                regions = repair_regions(path, source, request, diagnostic, accepted | rejected.keys())
+                implicated = checked_symbols(path, regions, diagnostic, check_source)
+                retained = accepted - implicated - rejected.keys() if implicated else set()
+                if passed and rejected:
+                    retained = accepted - rejected.keys()
+                if retained:
+                    trace.append({"event": "repair retained", "symbols": sorted(retained), "attempt": attempt})
+                proposed = set()
                 for name, start, end in regions:
-                    if pending and name not in pending:
+                    if name in retained:
                         continue
-                    symbol = name.rsplit(".", 1)[-1] if name else None
-                    specific_check = name and len(regions) > 1 and (matched_frames or check_source)
-                    relevant = (not specific_check or symbol in matched_frames or
-                                re.search(r"\b" + re.escape(symbol) + r"\b", check_source))
+                    relevant = not implicated or name in implicated
                     observed = check_source + "\n" + diagnostic if relevant else "The public check covers another definition."
                     trace.append({"event": "repair region", "path": path, "symbol": name, "attempt": attempt})
                     try:
@@ -1848,7 +1896,10 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                         edits = None
                         break
                     edits.extend(region)
+                    if name:
+                        proposed.add(name)
             if edits is None:
+                accepted.clear()
                 try:
                     run_turn(model, root, None, memory, request + "\nLatest check output:\n" + diagnostic + error,
                              trace=trace, usage=usage, repair_file=path, target_only=True)
@@ -1861,7 +1912,7 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                     if rejected:
                         continue
                     if passed and repair_digest(root, path) != original:
-                        passed, diagnostic, checked_digest = observe()
+                        passed, diagnostic, checked_digest = observe(checked_digest)
                         if passed and original != checked_digest == repair_digest(root, path):
                             verified = True
                             break
@@ -1873,19 +1924,22 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                 trace.append(tool_event(call, result))
                 if not result.get("changed"):
                     raise ValueError(result.get("error", "The proposal left the target unchanged."))
+                accepted.update(proposed)
+                saved_digest = target.saved_digest
         except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
             error = "\nPrevious proposal rejected: " + excerpt(str(exc), 400)
             print(terminal_text(error.strip()), flush=True)
             trace.append({"event": "repair proposal rejected", "attempt": attempt, "error": error.strip()})
             continue
-        passed, diagnostic, checked_digest = observe()
+        passed, diagnostic, checked_digest = observe(saved_digest)
         error = ""
         if passed and not rejected and original != checked_digest == repair_digest(root, path):
             verified = True
             break
     outcome = "verified" if verified else "unverified"
     message = (f"Saved {path!r}. The supplied check passed." if verified else
-               f"Repair unverified for {path!r}. " + ("The last check failed." if not passed else
+               f"Repair unverified for {path!r}. " + ("The target changed outside the proposed edit." if checked_digest is None else
+                "The last check failed." if not passed else
                 "Some proposed edits could not be applied." if rejected else "No verified change."))
     memory.add("assistant", json.dumps({"answer": message}))
     print(message)

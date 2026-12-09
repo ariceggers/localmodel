@@ -272,6 +272,52 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(path.read_text(), original.replace("return 1", "return 4"))
         self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
 
+    def test_retry_preserves_an_accepted_function_outside_the_failing_check(self):
+        path = self.work / "policy.py"
+        base = "def quota():\n    return 0\n\ndef enabled():\n    return False\n"
+        failure = 'Traceback (most recent call last):\n  File "/workspace/check.py", line 9, in run\n    assert quota() == 4\nAssertionError'
+        foreign_frame = '  File "/workspace/elsewhere.py", line 2, in quota\n    raise ValueError("wrong")\nValueError: wrong'
+        cases = [(failure, "", ["quota"]), ("wrong result", "assert quota() == 4", ["quota"]),
+                 (foreign_frame, "", ["quota", "enabled"]), ("exit 1", "", ["quota", "enabled"])]
+        for output, check_source, expected in cases:
+            with self.subTest(output=output, check_source=check_source):
+                path.write_text(base)
+                trace = []
+                calls = []
+                def propose(model, target, lines, name, start, end, *args, **kwargs):
+                    calls.append(name)
+                    if name == "quota":
+                        value = 2 if calls.count(name) == 1 else 4
+                        code = f"def quota():\n    return {value}"
+                    else:
+                        code = "def enabled():\n    return True"
+                    return [{"start": start, "end": end, "text": code}]
+                with patch.object(app, "propose_region", side_effect=propose):
+                    result = app.checked_repair("model", self.root, app.Conversation(), path.name,
+                                                "Fix quota and enabled.", lambda: ("return 4" in path.read_text(), output),
+                                                trace, {}, check_source=check_source)
+                self.assertEqual(result, "verified")
+                self.assertEqual(calls, ["quota", "enabled"] + expected)
+                self.assertEqual(path.read_text(), base.replace("return 0", "return 4").replace("False", "True"))
+
+    def test_checked_repair_stops_when_the_check_replaces_the_saved_candidate(self):
+        path = self.work / "answer.py"
+        path.write_text("def answer():\n    return 1\n")
+        checks = []
+        def check():
+            checks.append(path.read_text())
+            if len(checks) == 2:
+                path.write_text("# change from another process\n")
+            return True, "ok"
+        trace = []
+        with patch.object(app, "chat", return_value="def answer():\n    return 2") as chat:
+            outcome = app.checked_repair("model", self.root, app.Conversation(), path.name, "fix answer", check, trace, {})
+        self.assertEqual(outcome, "unverified")
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(path.read_text(), "# change from another process\n")
+        self.assertFalse(trace[-1]["passed"])
+
     def test_checked_repair_scopes_requirements_and_indents_method_edits(self):
         source = self.work / "units.py"
         source.write_bytes(b"def total(n):\r\n    return n\r\n\r\nclass Meter:\r\n    def reset(self, n):\r\n        self.n = n\r\n")
