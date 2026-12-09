@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Require a current, complete view before the file tool replaces an existing file. Preserve competing file creations and recheck existing files before publishing an edit.
+
 - Retain the command, check output, and pending verification in the model-visible history of a checked repair, including after an interrupted session.
 
 - Open a saved session or start isolated Bash without loading a model. The first model request runs the readiness check.

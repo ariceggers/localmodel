@@ -557,8 +557,10 @@ class ReviewTests(unittest.TestCase):
         source.write_bytes(original)
         repair = app.RepairTarget(source.name)
         failures = {}
+        reads = {}
         def act(action, **args):
-            return app.file_tool(self.root, {"path": source.name, "action": action, **args}, failures, repair)
+            return app.file_tool(self.root, {"path": source.name, "action": action, **args}, failures, repair, reads=reads)
+        act("read")
         act("edit", old="missing", new="")
         for action, args in [("edit", {"old": "n}", "new": "n"}),
                              ("write", {"text": "items = [1"}),
@@ -578,6 +580,7 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only for a shown repair target line"):
             app.file_tool(self.root, {"action": "edit", "path": other.name, "line": 1, "new": ""}, failures, repair)
         source.write_text("items = [")
+        act("read")
         self.assertTrue(act("write", text="items = []")["ok"])
 
     def test_named_repair_bounds_repeated_misses_across_fresh_reads(self):
@@ -868,6 +871,60 @@ class WorkspaceTests(unittest.TestCase):
             self.tool("edit", "words", old="é", new="z")
         self.assertEqual((self.work / "words").read_bytes(), text.encode())
 
+    def test_whole_file_write_requires_contiguous_current_pages(self):
+        path = self.work / "words"
+        path.write_bytes(("é" * app.PAGE + "\r\ntail").encode())
+        reads = {}
+        def call(action, **args):
+            return app.perform(self.root, dict(action=action, path=path.name, **args), reads=reads)
+        self.assertTrue(call("write", text="short")["read_required"])
+        call("read", offset=app.PAGE)
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], 0)
+        call("read")
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], app.PAGE)
+        path.write_bytes(("à" * app.PAGE + "\r\ntail").encode())
+        call("read", offset=app.PAGE)
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], 0)
+        call("read")
+        call("read", offset=app.PAGE)
+        self.assertTrue(call("write", text="short")["ok"])
+        self.assertEqual(path.read_text(), "short")
+
+    def test_write_does_not_recreate_a_file_removed_after_a_read(self):
+        path = self.work / "notes"
+        path.write_text("old")
+        reads = {}
+        def call(action, **kwargs):
+            return app.file_tool(self.root, dict(action=action, path=path.name, **kwargs), {}, reads=reads)
+        call("read")
+        path.unlink()
+        self.assertTrue(call("write", text="old")["read_required"])
+        self.assertFalse(path.exists())
+        with self.assertRaises(FileNotFoundError):
+            call("read")
+        self.assertTrue(call("write", text="fresh")["ok"])
+
+    def test_edit_and_creation_preserve_a_competing_save_during_publication(self):
+        path = self.work / "config"
+        path.write_text("port=80")
+        publish = app.write_text
+        def update_first(*args):
+            path.write_text("port=80\nname=external")
+            return publish(*args)
+        with patch.object(app, "write_text", side_effect=update_first), self.assertRaisesRegex(ValueError, "changed"):
+            self.tool("edit", path.name, old="80", new="443")
+        self.assertEqual(path.read_text(), "port=80\nname=external")
+
+        fresh = self.work / "new"
+        link = os.link
+        def create_first(*args, **kwargs):
+            fresh.write_text("external")
+            return link(*args, **kwargs)
+        with patch.object(app.os, "link", side_effect=create_first), self.assertRaisesRegex(ValueError, "appeared"):
+            self.tool("write", fresh.name, text="localmodel")
+        self.assertEqual(fresh.read_text(), "external")
+        self.assertEqual(list(self.work.glob(".localmodel-*")), [])
+
     def test_boundary_on_every_path(self):
         outside = Path(self.temp.name) / "outside"
         outside.write_text("keep")
@@ -1035,6 +1092,27 @@ class LaunchTests(unittest.TestCase):
         self.assertIn('"text": "hi"', self.messages[-1][-1]["content"])
         self.launch("--test-only")
         self.pull.assert_called_once()
+
+    def test_whole_file_write_rechecks_what_the_model_read(self):
+        path = self.work / "settings.txt"
+        path.write_text("limit=1\n")
+        def replies():
+            yield {"action": "read", "path": "./settings.txt"}
+            path.write_text("limit=1\nowner=alice\n")
+            yield {"action": "write", "path": path.name, "text": "limit=2\n"}
+            self.assertEqual(path.read_text(), "limit=1\nowner=alice\n")
+            result = json.loads(self.messages[-1][-1]["content"].removeprefix("Tool result: "))
+            self.assertTrue(result["read_required"])
+            yield result["suggested_read"]
+            yield {"action": "write", "path": path.name, "text": "limit=2\nowner=alice\n"}
+            yield {"answer": "done"}
+        self.replies = replies()
+        self.launch("--model", self.model, prompts=["raise the limit", "/exit"])
+        self.assertEqual(path.read_text(), "limit=2\nowner=alice\n")
+        self.replies = iter([{"action": "write", "path": path.name, "text": "limit=3\n"}, {"answer": "stopped"}])
+        self.launch("--resume", prompts=["update again", "/exit"])
+        self.assertIn('"read_required": true', self.messages[-1][-1]["content"])
+        self.assertEqual(path.read_text(), "limit=2\nowner=alice\n")
 
     def test_overview_supplies_evidence_before_first_answer_and_is_read_only(self):
         main = self.work / "main.py"
@@ -1532,6 +1610,7 @@ class BenchmarkTests(unittest.TestCase):
             ("packing.py", "def boxes_needed(units, capacity): return 3", "held-out packing"),
         ):
             with self.subTest(path=path), patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "read", "path": path}),
                 json.dumps({"action": "write", "path": path, "text": replacement}),
                 '{"answer":"Fixed."}',
             ]):
@@ -1544,6 +1623,7 @@ class BenchmarkTests(unittest.TestCase):
                   "    if capacity == 3:\n        return units // capacity\n"
                   "    return (units + capacity - 1) // capacity\n")
         with patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "read", "path": "packing.py"}),
                 json.dumps({"action": "write", "path": "packing.py", "text": source}), '{"answer":"Done."}']):
             trial = app.bench_trial("model", "repair-test", 1)
         self.assertFalse(trial["passed"])
