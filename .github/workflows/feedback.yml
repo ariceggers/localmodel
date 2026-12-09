@@ -8,16 +8,25 @@ permissions:
 jobs:
   feedback:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read
+    env:
+      BENCH_MODEL: ${{ matrix.model }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        revision: [c2f3c3e, 01be518]
+        model:
+          - qwen2.5-coder:7b
+          - hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
           fetch-depth: 0
+      - run: git checkout --detach "${{ matrix.revision }}"
       - name: Prepare the sandbox and Ollama
         env:
           XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
@@ -27,19 +36,25 @@ jobs:
           sudo apt-get install -y bubblewrap zstd
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
-            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Run one matched pair with the real model
-        env:
-          TRIAL_SECONDS: ${{ github.event_name == 'push' && '300' || '1800' }}
+            -d "$(python3 -c 'import json,os;print(json.dumps(dict(model=os.environ["BENCH_MODEL"],stream=False)))')" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
+      - name: Download the previous hosted Qwen submission
+        uses: actions/download-artifact@v4
+        with:
+          name: feedback-pair-baseline-feedback
+          path: ${{ runner.temp }}/prior-run
+          github-token: ${{ github.token }}
+          run-id: 48119575893
+      - name: Run a checked repair and grade the saved file independently
         run: |
           trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
-          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout "$TRIAL_SECONDS" --output "$RUNNER_TEMP/feedback-results"
+          printf '%s  %s\n' '338e32b7302ec280b25b88c88d2a695847e7d84b931b83e97422ddffe84f7f39' "$RUNNER_TEMP/prior-run/focus.py" | sha256sum --check
+          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --checked-repair "$RUNNER_TEMP/prior-run/focus.py" \
+            --model "$BENCH_MODEL" --allow-cpu --timeout 900 --output "$RUNNER_TEMP/feedback-results"
       - name: Preserve the report, patches, and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: feedback-pair-${{ matrix.pair }}
+          name: checked-${{ matrix.revision }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/feedback-results/
           if-no-files-found: warn
           retention-days: 14
