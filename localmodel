@@ -2753,7 +2753,7 @@ def main():
                 current.resume(args.resume)
             if args.shell:
                 current.set_shell(True)
-            if args.model or args.test_only or args.resume is not None or args.shell:
+            if args.model or args.test_only:
                 current.check(args.model, save=bool(args.model))
             if not args.test_only:
                 current.interact()

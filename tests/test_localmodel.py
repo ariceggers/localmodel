@@ -1004,6 +1004,24 @@ class LaunchTests(unittest.TestCase):
         with patch("sys.argv", ["localmodel", *args]), patch("builtins.input", side_effect=prompts):
             app.main()
 
+    def test_resume_flag_can_show_the_last_trace_with_the_backend_offline(self):
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            memory.record({"kind": "trace", "request": "previous task", "outcome": "answered", "events": [], "usage": {}})
+        with patch.object(app, "api", side_effect=AssertionError("unexpected backend request")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--resume", prompts=["/trace", "/exit"])
+        self.assertIn("Request: 'previous task'", out.getvalue())
+        self.pull.assert_not_called()
+
+    def test_shell_flag_can_run_a_manual_command_with_the_backend_offline(self):
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check") as isolation, \
+                patch.object(app, "api", side_effect=AssertionError("unexpected backend request")):
+            self.launch("--shell", prompts=["/run printf ready > result", "/logs 1", "/exit"])
+        isolation.assert_called_once()
+        self.assertEqual((self.work / "result").read_text(), "ready")
+        self.pull.assert_not_called()
+
     def test_first_pull_chat_and_cached_relaunch(self):
         self.replies = iter([{"action": "write", "path": "hello.txt", "text": "hi"},
                              {"action": "read", "path": "hello.txt"}, {"answer": "It says hi."}])

@@ -1,6 +1,6 @@
 # localmodel
 
-a linux terminal coding harness for local models. launch it in a project directory to inspect files, edit code, and optionally run isolated bash jobs. use the managed ollama backend or connect an existing openai-compatible model server.
+a linux terminal coding harness for local models. open it in a project to inspect code, edit files, run the project's tests in isolated bash, and review the diff. sessions resume from disk. use managed ollama or connect an existing openai-compatible model server.
 
 ## requirements
 
@@ -100,73 +100,6 @@ for an older launcher that does not recognize `update`, run `git pull --ff-only 
 
 the updater checks the release asset's sha-256 and atomically replaces `~/.local/bin/localmodel`. when the contents change, it saves the previous copy as `~/.local/bin/localmodel.bak`, including any prompt edits. compare the two with `diff -u ~/.local/bin/localmodel.bak ~/.local/bin/localmodel`. models, configuration, and sessions live separately. restart the launcher to use the installed version. [releases](https://github.com/ariceggers/localmodel/releases) · [changelog](./CHANGELOG.md)
 
-## benchmark models
-
-`localmodel bench` runs three tasks in disposable projects with isolated bash. it requires the same bubblewrap setup as `--shell`. by default it uses the saved model and runs each task three times. repeat `-m` to compare models and use `--output` to save a json report. benchmark selections do not change your chat default.
-
-```bash
-localmodel bench --runs 1 --output bench.json
-localmodel bench -m bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M \
-  -m bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M --output comparison.json
-```
-
-the first two tasks trace a cli call and diagnose an invalid configuration. their graders check a requested final line against the fixture and verify the original files. to pass the repair task, the submitted implementation must pass the original unit test and the held-out cases in separate clean sandboxes. reports with `grader_version: 2` apply both checks. each model gets the same fixture for a given repetition, a fresh conversation per task, and temperature zero. ollama uses an 8,192-token context. set the matching context length yourself on compatible servers.
-
-the report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when the selected server supplies them. timing excludes model preparation and grading. results are checkpointed after each trial. a model setup or service error marks the comparison incomplete and exits nonzero. a completed benchmark can have failing tasks.
-
-on multi-gpu hosts, ollama chooses model placement. the report lists the nvidia devices visible to `nvidia-smi` and separately records the model's aggregate `size_vram` in bytes from ollama. a listed card may be idle. the benchmark also works when the nvidia inventory is unavailable. [ollama multi-gpu scheduling](https://docs.ollama.com/faq#how-does-ollama-load-models-on-multiple-gpus)
-
-### compare localmodel and aider on one gpu
-
-from a **full git clone** of this repository, run the following in your linux terminal. the comparison uses the same ollama model for both clients. on ubuntu, install git, python venv, and bubblewrap first.
-
-```bash
-sudo apt-get install -y git python3-venv bubblewrap
-python3 -m venv "$HOME/.local/share/localmodel/aider-venv"
-"$HOME/.local/share/localmodel/aider-venv/bin/python" -m pip install 'aider-chat==0.86.0'
-python3 benchmarks/compare_aider.py --verify
-python3 benchmarks/compare_aider.py --aider "$HOME/.local/share/localmodel/aider-venv/bin/aider"
-```
-
-the default model is `qwen2.5-coder:7b`. the runner starts or reuses local ollama, downloads missing weights, checks gpu allocation, and runs ten unattended trials. use `--model name:tag` for another ollama tag (including `hf.co/owner/repo:quant`) or `--case search-lines` for two trials. both clients request 8,192 context tokens, temperature zero, and up to 2,048 output tokens per response. each gets five minutes per trial by default. supply `--timeout seconds` to change it.
-
-the five cases cover search line numbering, utf-8 context budgets, the repair grader, git ignore rules, and malformed model replies. to fit small context windows, both clients receive the same editable definitions extracted from the historical launcher and the same issue text. the localmodel trial uses its file-tool loop. aider uses diff edits with automatic lint, tests, and shell suggestions disabled. neither receives the regression tests. the grader reinserts edits in the starting launcher and runs two original tests in a fresh bubblewrap sandbox. `--verify` checks that every baseline reproduces its defect and every reference edit passes. this measures focused repairs with file locations supplied.
-
-to rerun a single localmodel trial after changing the harness, use the same model tag as the earlier report. this command only requires localmodel's benchmark dependencies.
-
-```bash
-python3 benchmarks/compare_aider.py --tool localmodel --case context-budget --model qwen2.5-coder:7b
-```
-
-results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in a timestamped directory. override it with `--output new_directory`. `report.json` records model digest, hardware, versions, commits, wall time, process status, and patch scores after each trial. each tool has its own log, proposed patch when available, and test output. timing includes client startup and excludes model preparation and grading. compare both scores and logs. a single run is ten attempts on five issues. results stay on your machine.
-
-#### measure whether a failing example helps
-
-```bash
-python3 benchmarks/compare_aider.py --feedback-pairs 3 --model qwen2.5-coder:7b
-```
-
-the repair request follows the test output. when localmodel tries to finish with the target unchanged, it reads the file and gives the model one more opportunity to edit. a second unchanged answer is recorded as `unchanged`. each trial reports file changes separately from test scores.
-
-the **real model feedback benchmark** workflow runs each pair on its own hosted cpu runner and uploads the report, patches, and logs. a manual run allows 30 minutes per attempt. pushing a commit to a branch under `bench/run-reviewed/` runs the same suite with the local five-minute limit. each new branch or update starts one run.
-
-this runs nine localmodel sessions on the historical `context-budget` issue. for each pair, the model writes one draft. two new sessions then revise identical copies with the same request and time limit. the feedback session also sees the python check for `excerpt("café", 0) == ""` and its actual output on that draft. the control session receives only the revision request. the runner alternates which revision goes first. use `--tool aider --aider /path/to/aider` to run the same experiment with aider.
-
-to test a retry on a patch the model already wrote, pass its saved `focus.py`. the runner copies the file, records its sha256, and grades it once. each pair uses two fresh sessions with that same starting file and the same time limit. only the feedback session receives the new public test output. private test results stay in the report and logs.
-
-```bash
-python3 benchmarks/compare_aider.py --feedback-pairs 1 --replay-draft /path/to/focus.py --model qwen2.5-coder:7b
-python3 benchmarks/compare_aider.py --checked-repair /path/to/focus.py --model qwen2.5-coder:7b
-```
-
-the runner reinserts each valid submission into the historical launcher and executes the public example inside a fresh bubblewrap sandbox. it grades the patch separately with the two original private tests. `report.json` records the starting file hash, public result and private score for each attempt. `pair_outcomes` counts pairs where both revisions passed, only the control passed, only the feedback revision passed, or neither passed. `failed_example_drafts` shows how often each revision fixed an observed public failure and passed private grading. an interrupted client or an ungradable initial draft makes the pair incomplete. each attempt directory keeps its submitted file and public output when available. three pairs are a small sample on one issue.
-
-to measure the checked repair on fresh drafts, use the same paired command with `--check-feedback`. only the feedback arm can rerun the public example while editing. the control gets the same draft. both are graded against the same private tests. the report records which mode was used.
-
-```bash
-python3 benchmarks/compare_aider.py --check-feedback --feedback-pairs 3 --model qwen2.5-coder:7b
-```
-
 ## working in a project
 
 the assistant can list, search, read, write, edit, rename, and delete files under the launch directory. file tools operate as the calling user and do not follow symlinks.
@@ -265,7 +198,7 @@ localmodel --resume
 localmodel --resume --shell
 ```
 
-resume selects the saved backend and model by default. pass `-m owner/repo:quant` to switch models while keeping the conversation. the launcher waits for a new request. shell jobs end with the old process, and recorded commands are never replayed.
+resume opens the saved session locally. you can read `/trace` and `/diff` while the model server is offline. the first request that uses the model checks the saved backend and model. pass `-m owner/repo:quant` to switch models while keeping the conversation. the launcher waits for a new request. shell jobs end with the old process, and recorded commands are never replayed.
 
 each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private jsonl file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. files are grouped by the project's absolute path. they contain plaintext project excerpts and command output. one terminal can write a given session at a time. after a process is killed, resume and enter `/trace` to see the last recorded operations. an unfinished request shows `completion unconfirmed`. resuming does not replay its commands.
 
@@ -290,7 +223,11 @@ ask the model to run the project's tests, fix a failure, and rerun the check. to
 
 each job starts in `/workspace`, a writable mount of the launch directory. system tools under `/usr` are read-only. each job gets its own temporary home, temporary directory, and network namespace. preinstall project dependencies before starting an offline build. use a project checkout as the launch directory.
 
-commands return combined stdout and stderr, a job id, and an exit code on completion. `/jobs` lists jobs, `/logs id` follows new output, and `/stop id` terminates a job. ctrl+c while following logs returns to the prompt. ending the session stops its jobs. the launcher keeps the latest 6,000 bytes of unread output per job and reports discarded bytes.
+`--shell` checks shell isolation at startup. manual commands work before a model is loaded. commands return combined stdout and stderr, a job id, and an exit code on completion. `/jobs` lists jobs, `/logs id` follows new output, and `/stop id` terminates a job. ctrl+c while following logs returns to the prompt. ending the session stops its jobs. the launcher keeps the latest 6,000 bytes of unread output per job and reports discarded bytes.
+
+## benchmark models
+
+run `localmodel bench --runs 1` to try the selected model on three disposable projects. the benchmark guide covers setup, comparing models, running aider on the same hardware, and replaying failed repairs. [benchmark guide](./benchmarks/README.md)
 
 ## test the launcher
 
