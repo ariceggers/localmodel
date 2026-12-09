@@ -179,7 +179,7 @@ to verify a repair with a project test, quote the command and any path containin
 /repair --check "python3 -m unittest discover -s tests" parser.py handle an empty input file
 ```
 
-the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals and reports success when the target has changed and the supplied check exits zero. for python files, the model can work on named functions separately. the editor checks each proposed function and supplies the outer indentation for method edits. inspect `/trace` for check results and rejected edits. a failing repair leaves the last saved edit available for inspection with `/diff`.
+the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals and reports success when the target has changed and the supplied check exits zero. for python files, the model can work on named functions separately. the editor checks each proposed function and supplies the outer indentation for method edits. after saving a patch, a retry keeps accepted edits in other functions when the failing check identifies the affected code. rejected proposals remain eligible for retry. if the check gives no location, the harness can revisit every selected function. if the file changes in another terminal before verification, the harness reports the conflict in `/trace` and leaves the repair unverified. inspect `/trace` for check results and rejected edits. a failing repair leaves the last saved edit available for inspection with `/diff`.
 
 for a `/repair` target up to 8 kibibytes, localmodel includes a numbered copy when it fits the available prompt budget. the repair-specific system instruction lets the model finish by submitting several line replacements together. localmodel verifies the source still matches, checks every range, and saves the changes in one write. larger files use the paged file tools.
 
@@ -299,6 +299,12 @@ python3 -m unittest discover -s tests -v
 ```
 
 the tests cover file tools, model selection, bash jobs, session recovery, compaction, and grading. ci exercises the compatible http api with scripted replies and runs real bubblewrap isolation. pull requests and releases start a fresh managed ollama installation and check model discovery through both apis. on pull requests, qwen2.5-coder 1.5b also reviews a small python change on cpu. use `localmodel bench` for measurements on actual model weights. set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
+
+to check real model operations through a compatible server, pass a model id that the server already lists. the test creates a temporary project, repairs a file through the terminal client, runs a shell check, and resumes the session. it verifies the saved file's permissions and line endings.
+
+```bash
+python3 tests/live_checked_repair.py qwen2.5-coder:7b --base http://127.0.0.1:11434/v1
+```
 
 ## cut a release
 
