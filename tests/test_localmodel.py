@@ -766,6 +766,16 @@ class BackendTests(unittest.TestCase):
                     self.assertRaisesRegex(app.LauncherError, "LOCALMODEL_CHAT_TIMEOUT"):
                 app.api("chat", {})
 
+    def test_interrupting_an_inference_request_closes_the_connection(self):
+        with patch.object(app.http.client, "HTTPConnection") as transport:
+            transport.return_value.getresponse.side_effect = KeyboardInterrupt()
+            for endpoint in ("chat", "chat/completions", "pull"):
+                with self.subTest(endpoint=endpoint), self.assertRaises(KeyboardInterrupt) as stopped:
+                    app.api(endpoint, {})
+                expected = KeyboardInterrupt if endpoint == "pull" else app.InferenceInterrupted
+                self.assertIs(type(stopped.exception), expected)
+            self.assertEqual(transport.return_value.close.call_count, 3)
+
     def test_json_mode_falls_back_only_on_explicit_format_rejection(self):
         model = app.ServerModel("http://127.0.0.1:1234/v1", "format-test")
         reply = {"choices": [{"message": {"content": '{"answer":"ok"}'}}]}
@@ -1136,6 +1146,32 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("Request: 'previous task'", out.getvalue())
         self.pull.assert_not_called()
 
+    def test_interrupted_inference_keeps_the_prompt_and_does_not_replay_a_write(self):
+        calls = []
+        def server(endpoint, payload, *, base):
+            if len(payload["messages"]) == 1:
+                text = '{"answer":"ready"}'
+            else:
+                calls.append(payload)
+                if len(calls) == 2:
+                    raise app.InferenceInterrupted()
+                text = ('{"action":"write","path":"marker","text":"saved"}' if len(calls) == 1
+                        else '{"answer":"following the new request"}')
+            return {"choices": [{"message": {"content": text}}]}
+
+        with patch.object(app, "api", side_effect=server), patch.object(app, "perform", wraps=app.perform) as perform, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.launch(prompts=["/backend lmstudio", "/model test", "create marker", "/trace", "/exit"])
+            with app.session("latest") as memory:
+                self.assertEqual(memory.last_trace["outcome"], "interrupted")
+                self.assertEqual([e["action"] for e in memory.last_trace["events"]], ["write"])
+            self.launch("--resume", prompts=["leave the marker alone", "/exit"])
+        self.assertIn("Outcome: interrupted", output.getvalue())
+        self.assertEqual([c.args[1]["action"] for c in perform.call_args_list], ["write"])
+        self.assertEqual((self.work / "marker").read_text(), "saved")
+        self.assertIn("interrupted", str(calls[-1]["messages"]))
+        self.assertEqual(calls[-1]["messages"][-1]["content"], "leave the marker alone")
+
     def test_shell_flag_can_run_a_manual_command_with_the_backend_offline(self):
         with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check") as isolation, \
                 patch.object(app, "api", side_effect=AssertionError("unexpected backend request")):
@@ -1462,6 +1498,26 @@ class LaunchTests(unittest.TestCase):
         with self.assertRaisesRegex(app.LauncherError, "No saved sessions"):
             self.launch("--resume")
         self.assertFalse(app.session_paths(app.sessions_dir()))
+
+    def test_empty_auto_compaction_keeps_excerpts_and_the_current_request_on_resume(self):
+        request = "Keep the existing command-line flags."
+        recent = "Tool result: updated config.py"
+        system = {"role": "system", "content": app.SYSTEM}
+        trace = []
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            memory.add("user", request)
+            for _ in range(6):
+                memory.add("assistant", "Read config.py. " + "long " * 900)
+            memory.add("user", recent)
+            with patch.object(app, "chat", side_effect=app.EmptyReply("length")):
+                messages = memory.context(self.model, system, active_prompt=request, trace=trace)
+            self.assertTrue(any(e.get("used_fallback") for e in trace))
+            self.assertIn(request, str(messages))
+            self.assertLessEqual(sum(len(m["content"].encode()) + 32 for m in messages), app.PROMPT_BYTES)
+        with app.session("latest") as resumed:
+            self.assertIn("config.py", resumed.summary)
+            self.assertEqual(resumed.messages[-1]["content"], recent)
 
     def test_session_listing_is_offline(self):
         with patch.object(app.shutil, "which", return_value=None):

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Return to the interactive prompt on Ctrl+C during model inference. Keep completed tool actions and the interrupted outcome in the session.
+
 - Recover an empty reply immediately after a successful write or edit with one tool-free status request. Record the attempt and include usage from the empty response.
 - Retry an empty generation after a file read once, using the recorded data and the existing tool permissions. Include the server's finish reason in the trace.
 

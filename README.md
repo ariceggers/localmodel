@@ -206,6 +206,8 @@ localmodel --resume --shell
 
 resume opens the saved session locally. you can read `/trace` and `/diff` while the model server is offline. the first request that uses the model checks the saved backend and model. pass `-m owner/repo:quant` to switch models while keeping the conversation. the launcher waits for a new request. shell jobs end with the old process, and recorded commands are never replayed.
 
+press ctrl+c while waiting for a model reply to return to the same prompt. `/trace` shows which tools already ran, and `/diff` shows saved changes. enter a new instruction to continue. use `/jobs` to inspect shell jobs that are still running.
+
 for new checked repairs, the conversation retains the check command, whether it ran on the original file or a saved edit, and an excerpt of its output. if the launcher stops during a check, its result stays pending in the transcript. you can ask what happened after resuming. a recorded pass applies to the file as it existed when the check ran.
 
 if a request fails after a file write, the error names the last file written. the session retains that information for the next request. use `/diff` to inspect the current contents.
@@ -216,7 +218,7 @@ after a successful `read`, an empty server reply gets one retry per tool loop. t
 
 each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private jsonl file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. files are grouped by the project's absolute path. they contain plaintext project excerpts and command output. one terminal can write a given session at a time. after a process is killed, resume and enter `/trace` to see the last recorded operations. an unfinished request shows `completion unconfirmed`. resuming does not replay its commands.
 
-before each chat step, including after a tool result, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, it reports compaction and asks the local model to summarize older messages. the chat continues with those notes, recent messages, and the active request. long individual messages can be excerpted for inference. the full transcript stays on disk. summaries can miss details.
+before each chat step, including after a tool result, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, it reports compaction and asks the local model to summarize older messages. if the model returns an empty or malformed summary, the launcher keeps excerpts of those messages. the chat continues with those notes, recent messages, and the active request. long individual messages can be excerpted for inference. the full transcript stays on disk. summaries can miss details.
 
 ## bash jobs
 
