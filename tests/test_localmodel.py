@@ -1172,6 +1172,51 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("interrupted", str(calls[-1]["messages"]))
         self.assertEqual(calls[-1]["messages"][-1]["content"], "leave the marker alone")
 
+    def test_resume_recovers_a_journaled_write_after_the_process_died_before_its_tool_message(self):
+        first = self.work / "encoder.py"
+        second = self.work / "decoder.py"
+        pid = os.fork()
+        if pid == 0:
+            try:
+                add = app.Conversation.add
+                def interrupt(memory, role, content):
+                    if role == "user" and content.startswith("Tool result:") and first.exists():
+                        os._exit(42)
+                    return add(memory, role, content)
+                self.replies = iter([{"action": "write", "path": first.name, "text": "v2"}])
+                with patch.object(app.Conversation, "add", interrupt):
+                    self.launch("-m", self.model, prompts=["update encoder.py, then decoder.py"])
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 42)
+        self.assertEqual(first.read_text(), "v2")
+        first.write_text("v2 with a later change")
+        self.assertFalse(second.exists())
+        self.launch("--resume", prompts=["/trace", "/exit"])
+        self.replies = iter([{"action": "write", "path": second.name, "text": "v2"}, {"answer": "done"}])
+        self.launch("--resume", prompts=["continue", "/exit"])
+        previous = self.messages[1][:-1]
+        notes = [m for m in previous if m["content"].startswith("Last recorded file operation:")]
+        self.assertEqual(len(notes), 1)
+        self.assertIn(first.name, notes[0]["content"])
+        self.assertEqual(first.read_text(), "v2 with a later change")
+        self.assertEqual(second.read_text(), "v2")
+
+    def test_resume_does_not_report_failed_or_unconfirmed_edits_as_saved(self):
+        for steps in ([], [{"action": "write", "path": "encoder.py", "error": "stale read"}],
+                      [{"action": "submit", "path": "encoder.py", "changed": False}]):
+            with self.subTest(steps=steps):
+                with app.session() as memory:
+                    memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+                    memory.add("assistant", '{"action":"write","path":"encoder.py","text":"v2"}')
+                    memory.record({"kind": "trace", "partial": "step" if steps else "start", "request": "update",
+                                   "outcome": "completion unconfirmed", "events": steps, "usage": {}})
+                    name = memory.journal_path.stem
+                with app.session(name) as resumed:
+                    self.assertEqual(len(resumed.messages), 1)
+                    self.assertEqual(resumed.last_trace["outcome"], "completion unconfirmed")
+
     def test_shell_flag_can_run_a_manual_command_with_the_backend_offline(self):
         with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check") as isolation, \
                 patch.object(app, "api", side_effect=AssertionError("unexpected backend request")):

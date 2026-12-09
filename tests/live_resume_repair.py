@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,7 @@ def main():
                        text=True, timeout=900)
         _, after = final_traces(journal)
         assert after["outcome"] == "answered", after
+        assert all(stat.S_ISREG(p.lstat().st_mode) for p in (first, second, checker)), "expected regular project files"
         current = first.stat()
         assert (saved.st_ino, saved.st_mtime_ns) == (current.st_ino, current.st_mtime_ns), "first edit was replayed"
         assert second.read_text() != DECODER and checker.read_text() == CHECK, after

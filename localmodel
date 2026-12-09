@@ -1545,6 +1545,14 @@ def session(resume=None):
                 pos += len(line)
             if not isinstance(memory.model, str):
                 raise LauncherError("The saved session has no model header.")
+            # A file operation can reach the trace just before its conversation message is written.
+            if event["kind"] == "trace" and event.get("partial") == "step" and event.get("events"):
+                step = event["events"][-1]
+                action = step.get("action")
+                saved = action in ("write", "edit") or (action == "submit" and step.get("changed"))
+                if saved and "error" not in step and isinstance(step.get("path"), str):
+                    memory.add("user", f"Last recorded file operation: {action} on {step['path']!r} completed "
+                               "before the interruption. Read the file to verify its current contents.")
             memory.resumed = True
         print(f"Session {path.stem}" + (" resumed." if resume is not None else " created."))
         yield memory
