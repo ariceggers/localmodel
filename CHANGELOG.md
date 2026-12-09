@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow longer inference waits with `LOCALMODEL_CHAT_TIMEOUT`. A timed-out chat request reports the active timeout.
+
 - Require a current, complete view before the file tool replaces an existing file. Preserve competing file creations and recheck existing files before publishing an edit.
 
 - Retain the command, check output, and pending verification in the model-visible history of a checked repair, including after an interrupted session.

@@ -75,6 +75,8 @@ the cli also accepts `-m/--model`, `--test-only`, `--shell`, `--sessions`, `--re
 
 after switching, type `/models` and copy the exact server model id into `/model id`. with a single advertised model, an ordinary request selects it automatically. set `LOCALMODEL_API_KEY` in your terminal if your compatible server requires a bearer token. the selected endpoint receives the conversation, file excerpts, and tool results. a resumed session restores its recorded backend and model.
 
+both backends wait up to 300 seconds for a model response by default. for slow cpu inference, start with `LOCALMODEL_CHAT_TIMEOUT=900 localmodel` to allow 15 minutes per model request.
+
 ## storage
 
 | data | default location |
@@ -105,6 +107,8 @@ the updater checks the release asset's sha-256 and atomically replaces `~/.local
 the assistant can list, search, read, write, edit, rename, and delete files under the launch directory. file tools operate as the calling user and do not follow symlinks.
 
 the `write` tool can create a file directly. to replace an existing file, the model must have seen its complete contents in the current request, through a read, a previous write, or the numbered source supplied for a repair. for a paged read, it follows each `next_offset` through the end. the harness checks the contents again before saving. if another editor changed the file, the model gets a fresh read location and the conflict appears in `/trace`. the `edit` tool can still replace a unique block in a larger file.
+
+localmodel serializes its own replacements and checks the destination immediately before renaming the prepared file. other programs that write during that final check and rename can still race with it. new file creation atomically reserves the name.
 
 an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. after two mismatches on the same file, the model must read it again before editing or overwriting it. if it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
 
@@ -245,6 +249,12 @@ to check real model operations through a compatible server, pass a model id that
 
 ```bash
 python3 tests/live_checked_repair.py qwen2.5-coder:7b --base http://127.0.0.1:11434/v1
+```
+
+to test competing edits, run the following against the same server. it changes a file after the model reads it and checks whether the model preserves both edits.
+
+```bash
+python3 tests/live_stale_write.py qwen2.5-coder:7b
 ```
 
 ## cut a release
