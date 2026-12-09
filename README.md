@@ -210,6 +210,8 @@ for new checked repairs, the conversation retains the check command, whether it 
 
 if a request fails after a file write, the error names the last file written. the session retains that information for the next request. use `/diff` to inspect the current contents.
 
+if the model sends an empty reply immediately after a successful `write` or `edit`, localmodel asks once for a plain-text status report. it supplies the original request, recent tool records, and the saved operation, all excerpted to fit. tools are disabled for that report. `/trace` shows the recovery attempt. a second empty reply or a tool request ends the turn with an error.
+
 each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private jsonl file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. files are grouped by the project's absolute path. they contain plaintext project excerpts and command output. one terminal can write a given session at a time. after a process is killed, resume and enter `/trace` to see the last recorded operations. an unfinished request shows `completion unconfirmed`. resuming does not replay its commands.
 
 before each chat step, including after a tool result, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, it reports compaction and asks the local model to summarize older messages. the chat continues with those notes, recent messages, and the active request. long individual messages can be excerpted for inference. the full transcript stays on disk. summaries can miss details.
@@ -258,6 +260,8 @@ to test competing edits, run the following against the same server. it changes a
 ```bash
 python3 tests/live_stale_write.py qwen2.5-coder:7b
 ```
+
+add `--empty-after-save` to inject one empty server reply after the edit and test the model’s recovery.
 
 ## cut a release
 

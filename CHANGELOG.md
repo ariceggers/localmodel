@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recover an empty reply immediately after a successful write or edit with one tool-free status request. Record the attempt and include usage from the empty response.
+
 - Report the last completed file write when a later step fails. Keep the failure and the recorded write available after resume.
 
 - Allow longer inference waits with `LOCALMODEL_CHAT_TIMEOUT`. A timed-out chat request reports the active timeout.
