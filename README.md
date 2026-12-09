@@ -208,6 +208,8 @@ resume opens the saved session locally. you can read `/trace` and `/diff` while 
 
 press ctrl+c while waiting for a model reply to return to the same prompt. `/trace` shows which tools already ran, and `/diff` shows saved changes. enter a new instruction to continue. use `/jobs` to inspect shell jobs that are still running.
 
+if the launcher stops after recording a completed file edit but before adding its result to the conversation, resume adds the recorded path and operation to the conversation once. the next request can check the current file, including any changes you made while the launcher was closed.
+
 for new checked repairs, the conversation retains the check command, whether it ran on the original file or a saved edit, and an excerpt of its output. if the launcher stops during a check, its result stays pending in the transcript. you can ask what happened after resuming. a recorded pass applies to the file as it existed when the check ran.
 
 if a request fails after a file write, the error names the last file written. the session retains that information for the next request. use `/diff` to inspect the current contents.
@@ -266,6 +268,14 @@ python3 tests/live_stale_write.py qwen2.5-coder:7b
 ```
 
 add `--empty-after-save` to inject one empty server reply after the edit and test the model’s recovery.
+
+run the two-file interruption test with the same server and the shell sandbox.
+
+```bash
+python3 tests/live_resume_repair.py qwen2.5-coder:7b
+```
+
+the test interrupts inference after the first edit, reopens the session in a fresh launcher, and asks the model to continue. it checks that the first file was preserved and the model ran the project tests. it then grades both modules again in a clean sandbox.
 
 ## cut a release
 

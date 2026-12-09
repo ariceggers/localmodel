@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recover a completed file operation from the journal when its tool result was interrupted before reaching the conversation.
+
 - Return to the interactive prompt on Ctrl+C during model inference. Keep completed tool actions and the interrupted outcome in the session.
 
 - Recover an empty reply immediately after a successful write or edit with one tool-free status request. Record the attempt and include usage from the empty response.
