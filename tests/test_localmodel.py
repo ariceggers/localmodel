@@ -1327,6 +1327,45 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(memory.last_trace["events"][-1]["reason"], "empty reply after write")
             self.assertEqual(json.loads(memory.messages[-1]["content"])["answer"], "Saved limit.txt with limit=2.")
 
+    def test_empty_reply_after_read_reuses_the_result_and_normal_tool_permissions(self):
+        path = self.work / "limit.txt"
+        path.write_text("limit=1")
+        replies = iter(['{"action":"read","path":"limit.txt"}', "", '{"action":"shell","command":"echo forbidden"}',
+                        '{"action":"edit","path":"limit.txt","old":"1","new":"2"}', '{"answer":"done"}'])
+        requests = []
+        def server(endpoint, payload, *, base):
+            if len(payload["messages"]) == 1:
+                return {"choices": [{"message": {"content": '{"answer":"ready"}'}}]}
+            requests.append(payload)
+            text = next(replies)
+            return {"choices": [{"message": {"content": text}, "finish_reason": "stop" if text else "length"}]}
+        with patch.object(app, "api", side_effect=server), patch.object(app, "perform", wraps=app.perform) as perform:
+            self.launch(prompts=["/backend lmstudio", "/model test", "raise the limit", "/exit"])
+        self.assertEqual([c.args[1]["action"] for c in perform.call_args_list], ["read", "edit"])
+        self.assertEqual(path.read_text(), "limit=2")
+        self.assertNotIn("response_format", requests[2])
+        self.assertIn("limit=1", requests[2]["messages"][-1]["content"])
+        self.assertIn("response_format", requests[3])
+        with app.session("latest") as memory:
+            trace = memory.last_trace
+            self.assertEqual(trace["outcome"], "answered")
+            self.assertEqual(trace["events"][1]["finish_reason"], "length")
+            self.assertIn("Shell tools require", trace["events"][2]["error"])
+
+    def test_only_one_empty_reply_after_read_is_retried_per_request(self):
+        path = self.work / "limit.txt"
+        path.write_text("limit=1")
+        read = '{"action":"read","path":"limit.txt"}'
+        replies = iter([read, "", read, ""])
+        def server(endpoint, payload, *, base):
+            text = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+            return {"choices": [{"message": {"content": text}}]}
+        with patch.object(app, "api", side_effect=server):
+            self.launch(prompts=["/backend lmstudio", "/model test", "read the limit", "/exit"])
+        with app.session("latest") as memory:
+            self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
+            self.assertEqual(sum(e.get("event") == "retry after read" for e in memory.last_trace["events"]), 1)
+
     def test_tool_free_report_rejects_another_tool_or_empty_answer(self):
         for index, report in enumerate(('{"action":"delete","path":"keep"}', '```json\n{"action":"delete","answer":"ok"}\n```',
                                         '{"answer":"  "}', "")):

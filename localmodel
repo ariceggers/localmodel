@@ -119,6 +119,11 @@ class LauncherError(Exception):
 class EmptyReply(LauncherError):
     """A completed generation contained no assistant text."""
 
+    def __init__(self, finish_reason):
+        self.finish_reason = finish_reason
+        detail = f" Finish reason: {finish_reason}." if finish_reason else ""
+        super().__init__("The server returned an empty assistant message." + detail)
+
 
 class ApiError(LauncherError):
     def __init__(self, server, endpoint, status, reason):
@@ -390,7 +395,7 @@ def assistant_content(message, finish_reason):
         return content
     if ((content is None or isinstance(content, str)) and finish_reason in (None, "stop", "length")
             and not any(message.get(key) for key in ("tool_calls", "function_call", "refusal"))):
-        raise EmptyReply("The server returned an empty assistant message.")
+        raise EmptyReply(finish_reason)
     raise LauncherError("The server returned no usable assistant text.")
 
 
@@ -1654,7 +1659,8 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     evidence = {}
     failed_edits = {}
     reads = {}
-    last_write = None
+    last_file_call = None
+    can_retry_read = True
     offer_source = repair is not None and not read_only
     retry_submission = True
     for _ in range(TURN_LIMIT):
@@ -1665,11 +1671,27 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 record_read(reads, repair.path, 0, repair.submit_source, None)
                 if trace is not None:
                     trace.append({"event": "numbered source", "path": repair.path})
+        empty_reason = None
         try:
             content = chat(model, messages, usage=usage)
-        except EmptyReply:
-            if last_write is None:
+        except EmptyReply as exc:
+            if last_file_call is None:
                 raise
+            empty_reason = exc.finish_reason
+            if last_file_call["action"] == "read":
+                if not can_retry_read:
+                    raise
+                can_retry_read = False
+                if trace is not None:
+                    trace.append({"event": "retry after read", "path": last_file_call["path"], "finish_reason": empty_reason})
+                print("Empty reply after read. Retrying the model with the recorded file data.", flush=True)
+                retry_system = {**system, "content": system["content"] + "\nUse the latest file read above. "
+                                "Return one JSON object for the next step or the answer."}
+                retry_messages = memory.context(model, retry_system, usage=usage, active_prompt=prompt, trace=trace)
+                content = chat(model, retry_messages, usage=usage, plain_text=True)
+            else:
+                content = None
+        if content is None:
             call = {"answer": ""}
         else:
             memory.add("assistant", content)
@@ -1678,7 +1700,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 if not isinstance(call, dict) or not (isinstance(call.get("answer"), str) or isinstance(call.get("action"), str)):
                     raise ValueError("Expected an answer or action.")
             except (ValueError, RecursionError):
-                last_write = None
+                last_file_call = None
                 invalid_replies += 1
                 hint = 'Return one JSON object: {"answer":"your reply"} or a documented tool action.'
                 memory.add("user", hint)
@@ -1688,17 +1710,18 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                     raise LauncherError("Stopped after three consecutive invalid model replies. Inspect /trace.")
                 continue
         if "action" not in call and not call["answer"].strip():
-            if last_write is None:
+            if last_file_call is None or last_file_call["action"] == "read":
                 raise LauncherError("The model returned an empty answer.")
-            note = f"The previous reply was empty after saving {last_write['path']!r}. Requesting a final report."
+            note = f"The previous reply was empty after saving {last_file_call['path']!r}. Requesting a final report."
             memory.add("user", note)
             print(terminal_text(note), flush=True)
             if trace is not None:
-                trace.append({"event": "report requested", "reason": "empty reply after write", "path": last_write["path"]})
-            call = {"answer": report_saved_write(model, prompt, last_write, trace, usage)}
+                trace.append({"event": "report requested", "reason": "empty reply after write",
+                              "path": last_file_call["path"], "finish_reason": empty_reason})
+            call = {"answer": report_saved_write(model, prompt, last_file_call, trace, usage)}
             memory.add("assistant", json.dumps(call, ensure_ascii=False))
             can_retry_unchanged = False
-        last_write = None
+        last_file_call = None
         invalid_replies = 0
         try:
             if call.get("action") == "submit" and repair is not None:
@@ -1777,8 +1800,9 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             print(terminal_text(f"  Tool error: {exc}"))
         if trace is not None:
             trace.append(tool_event(call, result))
-        if call.get("action") in ("write", "edit") and result.get("ok"):
-            last_write = call
+        if ((call.get("action") in ("write", "edit") and result.get("ok"))
+                or (call.get("action") == "read" and "text" in result)):
+            last_file_call = call
         memory.add("user", "Tool result: " + json.dumps(result, ensure_ascii=False))
         if call.get("action") == "submit" and result.get("changed"):
             if repair_digest(root, repair.path) == original:
