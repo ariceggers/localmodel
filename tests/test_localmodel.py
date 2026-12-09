@@ -251,6 +251,9 @@ class ReviewTests(unittest.TestCase):
             app.workspace_request("model", self.root, None, memory,
                                   '/repair --check "python3 check.py" "small file.py" correct value')
         self.assertEqual(observed, ["2", "3", "4"])
+        self.assertNotIn("Changes already saved", chat.call_args_list[0].args[1][-1]["content"])
+        self.assertIn("-    return 2", chat.call_args_list[2].args[1][-1]["content"])
+        self.assertIn("+    return 3", chat.call_args_list[2].args[1][-1]["content"])
         self.assertIn("one too small", chat.call_args_list[2].args[1][-1]["content"])
         self.assertIn("got 3", chat.call_args_list[1].args[1][-1]["content"])
         self.assertEqual(memory.last_trace["outcome"], "verified")
