@@ -34,7 +34,7 @@ def main():
             if not changed and call.get("action") == "read" and Path(call["path"]) == Path(path.name):
                 path.write_text(f"limit=1\n{owner}\n")
                 changed = True
-            if call.get("action") == "write" and result.get("ok"):
+            if call.get("action") in ("write", "edit") and result.get("ok"):
                 saved = True
             return result
 
