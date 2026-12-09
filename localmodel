@@ -116,6 +116,10 @@ class LauncherError(Exception):
     pass
 
 
+class InferenceInterrupted(KeyboardInterrupt):
+    """The user stopped waiting for a model HTTP request."""
+
+
 class EmptyReply(LauncherError):
     """A completed generation contained no assistant text."""
 
@@ -261,6 +265,10 @@ def api(endpoint, payload=None, timeout=300, *, base=None):
         if not isinstance(result, dict) or "error" in result:
             raise LauncherError(f"Unexpected {endpoint} response: {result!r}")
         return result
+    except KeyboardInterrupt:
+        if inference:
+            raise InferenceInterrupted from None
+        raise
     except ConnectionRefusedError as exc:
         if base:
             raise LauncherError(f"Cannot connect to {base}. Start the local server in its application.") from exc
@@ -2242,6 +2250,9 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
         outcome = "answered" if answer is not None else "turn limit reached"
         if events and events[-1].get("event") == "repair unchanged":
             outcome = "unchanged"
+    except InferenceInterrupted:
+        memory.add("user", "The user interrupted this request while waiting for the model.")
+        print("\nStopped waiting for the model. Use /trace to inspect completed steps.")
     except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
         outcome = f"failed: {exc}"
         last_write = next((event for event in reversed(events)
@@ -2902,6 +2913,8 @@ class InteractiveChat:
                     return
                 if prompt:
                     self.command(prompt)
+            except InferenceInterrupted:
+                print("\nStopped waiting for the model.")
             except EOFError:
                 print()
                 return
