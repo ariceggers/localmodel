@@ -8,11 +8,22 @@ permissions:
 jobs:
   feedback:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read
+    env:
+      BENCH_MODEL: ${{ matrix.model }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        include:
+          - label: original
+            prior: checked-01be518-2
+            model: qwen2.5-coder:7b
+          - label: obliteratus
+            prior: checked-01be518-3
+            model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     steps:
       - uses: actions/checkout@v6
         with:
@@ -27,19 +38,63 @@ jobs:
           sudo apt-get install -y bubblewrap zstd
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
-            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Run one matched pair with the real model
-        env:
-          TRIAL_SECONDS: ${{ github.event_name == 'push' && '300' || '1800' }}
+            -d "$(python3 -c 'import json,os;print(json.dumps(dict(model=os.environ["BENCH_MODEL"],stream=False)))')" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
+      - name: Download the previous hosted Qwen submission
+        uses: actions/download-artifact@v4
+        with:
+          name: feedback-pair-baseline-feedback
+          path: ${{ runner.temp }}/prior-run
+          github-token: ${{ github.token }}
+          run-id: 48119575893
+      - name: Run a checked repair and grade the saved file independently
         run: |
           trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
-          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout "$TRIAL_SECONDS" --output "$RUNNER_TEMP/feedback-results"
+          printf '%s  %s\n' '338e32b7302ec280b25b88c88d2a695847e7d84b931b83e97422ddffe84f7f39' "$RUNNER_TEMP/prior-run/focus.py" | sha256sum --check
+          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --checked-repair "$RUNNER_TEMP/prior-run/focus.py" \
+            --model "$BENCH_MODEL" --allow-cpu --timeout 900 --output "$RUNNER_TEMP/feedback-results"
+      - name: Fetch the matching scoped-retry result
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.prior }}
+          path: ${{ runner.temp }}/scoped-results
+          github-token: ${{ github.token }}
+          run-id: 48323352054
+      - name: Check ordinary and bounded inputs in isolated sandboxes after private grading
+        if: always()
+        run: |
+          sudo /usr/bin/python3 - "$RUNNER_TEMP" <<'PYCODE'
+          from contextlib import closing
+          from pathlib import Path
+          import json, runpy, sys
+          bench = runpy.run_path("benchmarks/compare_aider.py")
+          app = bench["app"]
+          issue = next(i for i in bench["ISSUES"] if i.name == "context-budget")
+          _, base, _ = bench["inputs"](issue)
+          probe = """
+          from runpy import run_path
+          excerpt = run_path("localmodel")["excerpt"]
+          for text in ("ok", "café"):
+              out = excerpt(text, 128)
+              print("short input", repr(text), "pass" if out == text else "fail")
+          text = "é" * 100
+          over = [n for n in range(81) if len(excerpt(text, n).encode()) > n]
+          print("over-budget results", len(over), "out of 81")
+          """.strip() + "\n"
+          for folder in ("scoped-results", "feedback-results"):
+              path = Path(sys.argv[1]) / folder / "checked-repair" / "focus.py"
+              candidate = bench["apply_edit"](base, path.read_text(), issue.symbols)
+              with app.bench_workspace({"localmodel": candidate, "probe.py": probe}) as root:
+                  with closing(app.ShellSession(root)) as shell:
+                      result = shell.action({"action": "shell", "command": "/usr/bin/python3 -I -B probe.py"}, wait=10)
+                      print(folder, result["output"], flush=True)
+                      assert result.get("exit_code") == 0, result
+          PYCODE
       - name: Preserve the report, patches, and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: feedback-pair-${{ matrix.pair }}
+          name: checked-${{ matrix.label }}
           path: ${{ runner.temp }}/feedback-results/
           if-no-files-found: warn
           retention-days: 14
