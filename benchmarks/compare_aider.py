@@ -162,9 +162,11 @@ def grade(source, tests, names):
         finally:
             shell.close()
     output = result.get("output", "")
+    if result["state"] == "running":
+        return "timeout", output + "\nPrivate tests exceeded 20 seconds.\n"
     passed = (result.get("exit_code") == 0 and output.rstrip().endswith("\nOK")
               and re.search(r"(?m)^Ran " + str(len(names)) + r" tests? in ", output) is not None)
-    return bool(passed), output
+    return ("pass" if passed else "fail"), output
 
 
 def local_worker(model, trace_path, timeout, *, checked=False):
@@ -254,20 +256,20 @@ def regrade(issue, path):
     if issue.name == "context-budget":
         public_passed, log = public_example(submitted)
         print(f"Public example: {'PASS' if public_passed else 'FAIL'}\n{app.terminal_text(log)}", flush=True)
-    passed, log = grade(submitted, tests, issue.tests)
-    print(f"Private tests: {'PASS' if passed else 'FAIL'}\n{app.terminal_text(log)}", flush=True)
-    return public_passed and passed
+    status, log = grade(submitted, tests, issue.tests)
+    print(f"Private tests: {status.upper()}\n{app.terminal_text(log)}", flush=True)
+    return public_passed and status == "pass"
 
 
 def verify(issues):
     for issue in issues:
         _, baseline, tests = inputs(issue)
-        passed, before = grade(baseline, tests, issue.tests)
-        if passed or "FAIL: " + issue.tests[0].split(".")[-1] not in before:
+        status, before = grade(baseline, tests, issue.tests)
+        if status != "fail" or "FAIL: " + issue.tests[0].split(".")[-1] not in before:
             raise RuntimeError(f"{issue.name}: baseline did not reproduce the expected failing assertion\n{before}")
         reference = focus(git("show", issue.fix + ":localmodel"), issue.symbols)
-        passed, after = grade(apply_edit(baseline, reference, issue.symbols), tests, issue.tests)
-        if not passed:
+        status, after = grade(apply_edit(baseline, reference, issue.symbols), tests, issue.tests)
+        if status != "pass":
             raise RuntimeError(f"{issue.name}: reference repair failed\n{after}")
         print(f"{issue.name}: baseline fails, reference passes", flush=True)
 
@@ -320,20 +322,20 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
         try:
             draft = read_candidate(project / "focus.py")
         except (ValueError, OSError) as exc:
-            result.update(passed=False, grading_error=str(exc))
+            result.update(passed=False, private_status="ungraded", grading_error=str(exc))
             return result, None, None
         (result_dir / "focus.py").write_bytes(draft.encode("utf-8"))
         result["changed"] = draft != initial
         try:
             submitted = apply_edit(baseline, draft, issue.symbols)
         except (ValueError, SyntaxError, RecursionError) as exc:
-            result.update(passed=False, grading_error=str(exc))
+            result.update(passed=False, private_status="ungraded", grading_error=str(exc))
             return result, draft, None
     patch = difflib.unified_diff(source_lines(baseline), source_lines(submitted), "a/localmodel", "b/localmodel")
     (result_dir / "candidate.patch").write_text("".join(patch))
-    passed, output = grade(submitted, tests, issue.tests)
+    status, output = grade(submitted, tests, issue.tests)
     (result_dir / "tests.log").write_text(output)
-    result["passed"] = passed
+    result.update(passed=status == "pass", private_status=status)
     return result, draft, submitted
 
 
@@ -357,9 +359,10 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
                 entry["public_passed"], feedback = public_example(submitted)
                 (output / folder / "public.log").write_text(feedback + "\n", encoding="utf-8")
         status = entry["agent_status"]
-        if status != "completed" and entry.get("outcome"):
+        if entry.get("outcome") and entry["outcome"] != "answered":
             status += f" ({app.terminal_text(entry['outcome'])})"
-        print(f"  tests {'PASS' if entry['passed'] else 'FAIL'} | {entry['seconds']}s | {status}", flush=True)
+        edit = {True: "changed", False: "unchanged", None: "unavailable"}[entry["changed"]]
+        print(f"  {status} | file {edit} | private tests {entry['private_status'].upper()} | {entry['seconds']}s", flush=True)
         if entry.get("grading_error"):
             print(f"  grading error: {app.terminal_text(entry['grading_error'])}", flush=True)
         report["trials"].append(entry)
@@ -375,16 +378,17 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         folder = output / "replay-draft"
         folder.mkdir()
         (folder / "focus.py").write_bytes(draft.encode("utf-8"))
-        passed, private_log = grade(submitted, tests, issue.tests)
+        private_status, private_log = grade(submitted, tests, issue.tests)
         public_passed, observation = public_example(submitted)
         (folder / "tests.log").write_text(private_log, encoding="utf-8")
         observation += "\n"
         (folder / "public.log").write_text(observation, encoding="utf-8")
-        report["replay_draft"] = {"sha256": hashlib.sha256(draft.encode()).hexdigest(), "passed": passed,
+        report["replay_draft"] = {"sha256": hashlib.sha256(draft.encode()).hexdigest(), "passed": private_status == "pass",
+                                  "private_status": private_status,
                                   "public_passed": public_passed, "base_commit": parent, "reference_commit": issue.fix}
         app.save_text(output / "report.json", json.dumps(report, indent=2) + "\n")
         print(f"Replaying one saved draft across {len(pair_numbers)} pair(s). "
-              f"Public example: {'PASS' if public_passed else 'FAIL'}. Private tests: {'PASS' if passed else 'FAIL'}.",
+              f"Public example: {'PASS' if public_passed else 'FAIL'}. Private tests: {private_status.upper()}.",
               flush=True)
     for pair in pair_numbers:
         prefix = f"{issue.name}-{tool}-{pair:02d}-"
@@ -530,7 +534,8 @@ def main():
             (folder / "public.log").write_text(log + "\n")
         report["trials"].append(entry)
         app.save_text(report_file, json.dumps(report, indent=2) + "\n")
-        print(f"Checked repair: {entry.get('outcome', entry['agent_status'])}; public={entry['public_passed']}, private={entry['passed']}")
+        print(f"Checked repair: {entry.get('outcome', entry['agent_status'])} | "
+              f"public={entry['public_passed']} | private={entry['private_status']}")
         if entry.get("outcome") == "check already passed":
             raise RuntimeError(f"The public example already passed on the starting file. See {report_file} for private grading.")
         if entry.get("outcome") != "verified" or not entry["public_passed"] or not entry["passed"]:
