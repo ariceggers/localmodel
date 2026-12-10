@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `/shell ask` to review model-proposed Bash commands individually. Record each decision in the request trace and stop the turn on denial.
+
 - Recover a completed file operation from the journal when its tool result was interrupted before reaching the conversation.
 
 - Return to the interactive prompt on Ctrl+C during model inference. Keep completed tool actions and the interrupted outcome in the session.
