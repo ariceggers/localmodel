@@ -112,6 +112,8 @@ localmodel serializes its own replacements and checks the destination immediatel
 
 an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns an excerpt, a read offset, and nearby numbered lines when available. the model can replace a shown line while the file still matches that preview. after two misses, another exact edit or full write requires a reread. five misses at the same location in unchanged contents stop the request, even across rereads.
 
+if an ordinary edit misses the same location a third time after a reread, localmodel asks the model for one line replacement. that prompt includes the current request, the attempted edit, the numbered lines, and workspace guidance. the reply can select a shown line and supply its new text. the file tool checks the snapshot again before writing. `/trace` records the retry and the result of any edit.
+
 to verify a repair with a project test, quote the command and any path containing spaces.
 
 ```text

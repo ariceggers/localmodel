@@ -653,6 +653,36 @@ class ReviewTests(unittest.TestCase):
             app.file_tool(self.root, miss, previews)
         self.assertEqual(path.read_text(), "existing line\n")
 
+    def test_scoped_line_retry_checks_the_snapshot_and_cannot_dispatch_another_tool(self):
+        path = self.work / "guide.md"
+        other = self.work / "other"
+        other.write_text("keep")
+        original = "Use 2 workers.\n# user note\n"
+        miss = {"action": "edit", "path": path.name, "old": "workers = 2", "new": "workers = 4"}
+        read = {"action": "read", "path": path.name, "offset": 0}
+        valid = {"line": 1, "new": "Use 4 workers."}
+        for proposal, competing_save in ((valid, False), (valid, True), ({"action": "delete", "path": other.name}, False)):
+            with self.subTest(proposal=proposal, competing_save=competing_save):
+                path.write_text(original)
+                responses = iter([miss, read, miss, read, miss, {"answer": "finished"}])
+                def reply(model, messages, **kwargs):
+                    if "Translate the attempted edit" in messages[0]["content"]:
+                        self.assertEqual(json.loads(messages[-1]["content"])["path"], path.name)
+                        if competing_save:
+                            path.write_text(original + "later edit\n")
+                        return json.dumps(proposal)
+                    return json.dumps(next(responses))
+                memory = app.Conversation()
+                with patch.object(app, "chat", side_effect=reply):
+                    app.workspace_request("test", self.root, None, memory, "raise the worker count to four")
+                expected = original.replace("2", "4") if proposal == valid else original
+                if competing_save:
+                    expected = original + "later edit\n"
+                self.assertEqual(path.read_text(), expected)
+                self.assertEqual(other.read_text(), "keep")
+                retries = [e for e in memory.last_trace["events"] if e.get("event") == "line retry"]
+                self.assertEqual(retries, [{"event": "line retry", "path": path.name, "proposed": proposal == valid}])
+
     def test_stale_edit_loop_stops_before_turn_limit_and_saves_the_reason(self):
         source = self.work / "focus.py"
         source.write_text("aaa")

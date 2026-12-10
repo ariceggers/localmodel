@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Offer the same checked line replacements in ordinary edits as in named repairs. Bound repeated mismatches across rereads and show both paths when a move source is missing.
+- Offer checked line replacements in ordinary edits. After repeated mismatches and a reread, request one replacement against the displayed lines. Bound repeated misses and show both paths when a move source is missing.
 
 - Restore the result of a completed move, directory creation, or deletion when a process stops before the model receives it.
 
