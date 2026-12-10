@@ -59,6 +59,8 @@ python3 benchmarks/compare_aider.py --checked-repair /path/to/focus.py --model q
 
 the runner reinserts each valid submission into the historical launcher and executes the public example inside a fresh bubblewrap sandbox. it grades the patch separately with the two original private tests. `report.json` records the starting file hash, public result and private score for each attempt. `pair_outcomes` counts pairs where both revisions passed, only the control passed, only the feedback revision passed, or neither passed. `failed_example_drafts` shows how often each revision fixed an observed public failure and passed private grading. an interrupted client or an ungradable initial draft makes the pair incomplete. each attempt directory keeps its submitted file and public output when available. three pairs are a small sample on one issue.
 
+`--checked-repair` succeeds when the public example fails on the starting file, passes on the saved edit, and private grading passes. if the example already passed, the report keeps the private score and the command exits with a diagnostic.
+
 to measure the checked repair on fresh drafts, use the same paired command with `--check-feedback`. only the feedback arm can rerun the public example while editing. the control gets the same draft. both are graded against the same private tests. the report records which mode was used.
 
 ```bash

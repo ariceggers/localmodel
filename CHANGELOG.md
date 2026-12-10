@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve occupied move destinations, including when two moves race for the same name.
+- Distinguish a failing check repaired by an edit from a check that already passed. Mark request completion as unconfirmed when an empty model reply after a save ends in a status report.
+
 - Add `/shell ask` to review model-proposed Bash commands individually. Record each decision in the request trace and stop the turn on denial.
 
 - Recover a completed file operation from the journal when its tool result was interrupted before reaching the conversation.

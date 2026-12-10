@@ -88,7 +88,7 @@ To use a file tool, output one of the following JSON objects and wait for its re
 {"action":"write","path":"filename","text":"complete new contents"}
 {"action":"edit","path":"filename","old":"exact unique text","new":"replacement"}
 {"action":"mkdir","path":"directory"}
-{"action":"move","path":"source","to":"destination"}
+{"action":"move","path":"source","to":"unused destination"}
 {"action":"delete","path":"file or empty directory"}
 List and read accept an optional integer offset. Use next_offset from a result to continue.
 Search a directory for a case-sensitive literal to locate symbols or error messages. Matches
@@ -540,6 +540,20 @@ class FileChanged(ValueError):
     """The destination changed after the proposed edit was prepared."""
 
 
+def rename_noreplace(src_fd, source, dst_fd, destination):
+    """Move one directory entry only if the destination is still vacant."""
+    import ctypes
+    src, dst = os.fsencode(source), os.fsencode(destination)
+    if b"\0" in src or b"\0" in dst:
+        raise ValueError("embedded null byte")
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, "Atomic no-replace rename is unavailable", destination)
+    if rename(src_fd, src, dst_fd, dst, 1) != 0:  # RENAME_NOREPLACE
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
 def publish_new_file(fd, temp, name):
     try:
         os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
@@ -547,13 +561,7 @@ def publish_new_file(fd, temp, name):
         if exc.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.EMLINK):
             raise
         # Some Linux mounts support atomic no-replace rename but cannot create hard links.
-        import ctypes
-        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-        if rename is None:
-            raise
-        if rename(fd, os.fsencode(temp), fd, os.fsencode(name), 1) != 0:  # RENAME_NOREPLACE
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error), name) from exc
+        rename_noreplace(fd, temp, fd, name)
 
 
 def write_text(fd, name, text, original):
@@ -985,7 +993,7 @@ def perform(root, call, *, repair=None, reads=None):
             with parent_fd(root, call["to"]) as (dest, target):
                 if target == ".":
                     raise ValueError("Provide a destination filename.")
-                os.rename(name, target, src_dir_fd=fd, dst_dir_fd=dest)
+                rename_noreplace(fd, name, dest, target)
         elif action == "delete":
             mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
             if stat.S_ISDIR(mode):
@@ -1763,7 +1771,8 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             if trace is not None:
                 trace.append({"event": "report requested", "reason": "empty reply after write",
                               "path": last_file_call["path"], "finish_reason": empty_reason})
-            call = {"answer": report_saved_write(model, prompt, last_file_call, trace, usage)}
+            report = report_saved_write(model, prompt, last_file_call, trace, usage)
+            call = {"answer": f"Saved {last_file_call['path']!r}. Request completion unconfirmed.\n" + report}
             memory.add("assistant", json.dumps(call, ensure_ascii=False))
             can_retry_unchanged = False
         last_file_call = None
@@ -2095,10 +2104,11 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
         return passed, output, before
 
     passed, diagnostic, checked_digest = observe(original)
+    baseline_passed = passed
     accepted = set()
     error = ""
     rejected = {}
-    verified = False
+    saved_and_passing = False
     for attempt in range(1, 4):
         if checked_digest is None:
             break
@@ -2161,7 +2171,7 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                     if passed and repair_digest(root, path) != original:
                         passed, diagnostic, checked_digest = observe(checked_digest)
                         if passed and original != checked_digest == repair_digest(root, path):
-                            verified = True
+                            saved_and_passing = True
                             break
                     raise ValueError("The proposal contains no changes.")
                 target.submit_source = source
@@ -2179,16 +2189,34 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
         passed, diagnostic, checked_digest = observe(target.expected_digest)
         error = ""
         if passed and not rejected and original != checked_digest == repair_digest(root, path):
-            verified = True
+            saved_and_passing = True
             break
-    outcome = "verified" if verified else "unverified"
-    message = (f"Saved {path!r}. The supplied check passed." if verified else
-               f"Repair unverified for {path!r}. " + ("The target changed outside the proposed edit." if checked_digest is None else
-                "The last check failed." if not passed else
-                "Some proposed edits could not be applied." if rejected else "No verified change."))
+    if saved_and_passing and baseline_passed:
+        outcome = "check already passed"
+        message = f"Saved {path!r}. The supplied check passed before and after the edit. The requested fix is unverified."
+    elif saved_and_passing:
+        outcome = "verified"
+        message = f"Saved {path!r}. The supplied check failed before the edit and passed afterward."
+    else:
+        outcome = "unverified"
+        reason = ("The target changed outside the proposed edit." if checked_digest is None else
+                  "The last check failed." if not passed else
+                  "Some proposed edits could not be applied." if rejected else "No verified change.")
+        message = f"Repair unverified for {path!r}. {reason}"
     memory.add("assistant", json.dumps({"answer": message}))
     print(message)
     return outcome
+
+
+def turn_outcome(answer, events):
+    if answer is None:
+        return "turn limit reached"
+    last_event = events[-1].get("event") if events else None
+    if last_event == "repair unchanged":
+        return "unchanged"
+    if last_event == "report requested":
+        return "completion unconfirmed"
+    return "answered"
 
 
 def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=None):
@@ -2283,9 +2311,7 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
                       + (argument or "Correctness and regressions") + "\nChanges:\n" + excerpt(changes, 6000))
         answer = run_turn(model, root, shell, memory, prompt, read_only=request == "/overview" or changes is not None,
                           trace=events, usage=usage, mcp=mcp, repair_file=repair_file)
-        outcome = "answered" if answer is not None else "turn limit reached"
-        if events and events[-1].get("event") == "repair unchanged":
-            outcome = "unchanged"
+        outcome = turn_outcome(answer, events)
     except ShellCommandNotApproved as exc:
         outcome = "shell command not approved"
         memory.add("user", str(exc))

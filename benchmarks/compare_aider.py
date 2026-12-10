@@ -180,15 +180,14 @@ def local_worker(model, trace_path, timeout, *, checked=False):
             else:
                 answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), prompt,
                                       trace=trace, usage=usage, repair_file="focus.py")
-                outcome = "answered" if answer is not None else "turn limit"
-                if trace and trace[-1].get("event") == "repair unchanged":
-                    outcome = "unchanged"
+                outcome = app.turn_outcome(answer, trace)
         except (app.LauncherError, OSError) as exc:
             outcome = f"failed: {exc}"
         record = json.dumps({"outcome": outcome, "events": trace, "usage": usage})
         app.save_text(trace_path, record + "\n")
         print(record)
-        return 0 if outcome in ("answered", "unchanged", "verified", "unverified") else 1
+        return 0 if outcome in ("answered", "unchanged", "completion unconfirmed",
+                                "verified", "unverified", "check already passed") else 1
     finally:
         os.close(root)
 
@@ -490,6 +489,8 @@ def main():
         report["trials"].append(entry)
         app.save_text(report_file, json.dumps(report, indent=2) + "\n")
         print(f"Checked repair: {entry.get('outcome', entry['agent_status'])}; public={entry['public_passed']}, private={entry['passed']}")
+        if entry.get("outcome") == "check already passed":
+            raise RuntimeError(f"The public example already passed on the starting file. See {report_file} for private grading.")
         if entry.get("outcome") != "verified" or not entry["public_passed"] or not entry["passed"]:
             raise RuntimeError(f"Checked repair did not pass all grading. See {report_file}.")
         return

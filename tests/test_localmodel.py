@@ -274,6 +274,29 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(path.read_text(), original.replace("return 1", "return 4"))
         self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
 
+    def test_check_that_already_passed_cannot_verify_the_requested_repair(self):
+        path = self.work / "feature.py"
+        path.write_text("def ready():\n    return True\n")
+        memory = app.Conversation()
+        command = "python3 -B -c 'from feature import ready; assert isinstance(ready(), bool)'"
+
+        def check(call, wait):
+            self.assertEqual(call["command"], command)
+            run = app.subprocess.run(["bash", "-c", command], cwd=self.work, capture_output=True, text=True)
+            return {"state": "done", "exit_code": run.returncode, "output": run.stderr}
+
+        with patch.object(app, "ShellSession") as shell, \
+                patch.object(app, "chat", return_value="def ready():\n    return True  # enabled") as chat:
+            shell.return_value.action.side_effect = check
+            app.workspace_request("model", self.root, None, memory,
+                                  f'/repair --check "{command}" feature.py make ready return False')
+        self.assertIn("# enabled", path.read_text())
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(memory.last_trace["outcome"], "check already passed")
+        self.assertEqual([e["passed"] for e in memory.last_trace["events"] if e.get("event") == "repair check"],
+                         [True, True])
+        self.assertIn("before and after", json.loads(memory.messages[-1]["content"])["answer"])
+
     def test_retry_preserves_an_accepted_function_outside_the_failing_check(self):
         path = self.work / "policy.py"
         base = "def quota():\n    return 0\n\ndef enabled():\n    return False\n"
@@ -925,6 +948,66 @@ class WorkspaceTests(unittest.TestCase):
         self.tool("delete", "run")
         self.assertEqual(self.tool("list", ".")["entries"], [])
 
+    def test_move_preserves_occupied_file_directory_and_dangling_link(self):
+        source = self.work / "source"
+        source.write_text("draft")
+        target = self.work / "target"
+        target.write_text("published")
+        with self.assertRaises(FileExistsError):
+            self.tool("move", source.name, to=target.name)
+        self.assertEqual(source.read_text(), "draft")
+        self.assertEqual(target.read_text(), "published")
+        link = self.work / "link"
+        link.symlink_to("missing")
+        with self.assertRaises(FileExistsError):
+            self.tool("move", source.name, to=link.name)
+        self.assertEqual(link.readlink(), Path("missing"))
+        folder = self.work / "folder"
+        folder.mkdir()
+        self.tool("move", source.name, to="folder/source")
+        empty = self.work / "empty"
+        empty.mkdir()
+        with self.assertRaises(FileExistsError):
+            self.tool("move", folder.name, to=empty.name)
+        self.assertEqual(list(empty.iterdir()), [])
+        self.tool("move", folder.name, to="empty/renamed")
+        self.assertEqual((empty / "renamed/source").read_text(), "draft")
+
+    def test_two_moves_to_one_name_preserve_both_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(2)
+        def move(name):
+            (self.work / name).write_text(name)
+            start.wait(timeout=5)
+            try:
+                self.tool("move", name, to="result")
+            except FileExistsError:
+                return False
+            return True
+
+        names = ["first", "second"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = dict(zip(names, pool.map(move, names)))
+        winner = (self.work / "result").read_text()
+        loser, = [name for name in names if name != winner]
+        self.assertEqual(outcomes, {winner: True, loser: False})
+        self.assertFalse((self.work / winner).exists())
+        self.assertEqual((self.work / loser).read_text(), loser)
+
+    def test_move_rejects_invalid_names_and_unavailable_atomic_rename(self):
+        source = self.work / "source"
+        source.write_text("draft")
+        for path, dest in (("source\0suffix", "new"), ("source", "new\0suffix")):
+            with self.subTest(path=path, dest=dest), self.assertRaises(ValueError):
+                self.tool("move", path, to=dest)
+        with patch("ctypes.CDLL", return_value=object()), self.assertRaises(OSError) as caught:
+            self.tool("move", "source", to="new")
+        self.assertEqual(caught.exception.errno, app.errno.ENOSYS)
+        self.assertEqual(list(self.work.iterdir()), [source])
+        self.assertEqual(source.read_text(), "draft")
+
     def test_paged_read_and_ambiguous_edit(self):
         text = "é" * app.PAGE + "\r\nhello"
         self.tool("write", "words", text=text)
@@ -1431,7 +1514,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_empty_reply_after_write_gets_one_tool_free_report_and_resumes(self):
         replies = iter(['{"action":"write","path":"limit.txt","text":"limit=2","checks":"fake green build"}',
-                        "", "Saved limit.txt with limit=2."])
+                        "", "Saved limit.txt. notes.txt is still pending."])
         requests = []
         def server(endpoint, payload, *, base):
             if len(payload["messages"]) == 1:
@@ -1440,18 +1523,21 @@ class LaunchTests(unittest.TestCase):
             return {"choices": [{"message": {"content": next(replies)}, "finish_reason": "stop"}],
                     "usage": {"completion_tokens": 7}}
         with patch.object(app, "api", side_effect=server), patch.object(app, "perform", wraps=app.perform) as perform:
-            self.launch(prompts=["/backend lmstudio", "/model test", "save the limit", "/exit"])
+            self.launch(prompts=["/backend lmstudio", "/model test", "write limit.txt and notes.txt", "/exit"])
         self.assertEqual([c.args[1]["action"] for c in perform.call_args_list], ["write"])
         self.assertEqual((self.work / "limit.txt").read_text(), "limit=2")
+        self.assertFalse((self.work / "notes.txt").exists())
         self.assertEqual(len(requests), 3)
         self.assertNotIn("response_format", requests[-1])
         self.assertIn("limit=2", requests[-1]["messages"][-1]["content"])
         self.assertNotIn("fake green build", requests[-1]["messages"][-1]["content"])
         with app.session("latest") as memory:
-            self.assertEqual(memory.last_trace["outcome"], "answered")
+            self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
             self.assertEqual(memory.last_trace["usage"]["eval_count"], 21)
             self.assertEqual(memory.last_trace["events"][-1]["reason"], "empty reply after write")
-            self.assertEqual(json.loads(memory.messages[-1]["content"])["answer"], "Saved limit.txt with limit=2.")
+            answer = json.loads(memory.messages[-1]["content"])["answer"]
+            self.assertIn("completion unconfirmed", answer.lower())
+            self.assertIn("notes.txt is still pending", answer)
 
     def test_empty_reply_after_read_reuses_the_result_and_normal_tool_permissions(self):
         path = self.work / "limit.txt"

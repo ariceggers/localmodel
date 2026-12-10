@@ -104,7 +104,7 @@ the updater checks the release asset's sha-256 and atomically replaces `~/.local
 
 ## working in a project
 
-the assistant can list, search, read, write, edit, rename, and delete files under the launch directory. file tools operate as the calling user and do not follow symlinks.
+the assistant can list, search, read, write, edit, rename, and delete files under the launch directory. file tools operate as the calling user and do not follow symlinks. a move requires an unused destination name. if another process takes the name first, the move fails and both entries stay in place.
 
 the `write` tool can create a file directly. to replace an existing file, the model must have seen its complete contents in the current request, through a read, a previous write, or the numbered source supplied for a repair. for a paged read, it follows each `next_offset` through the end. the harness checks the contents again before saving. if another editor changed the file, the model gets a fresh read location and the conflict appears in `/trace`. the `edit` tool can still replace a unique block in a larger file.
 
@@ -118,7 +118,9 @@ to verify a repair with a project test, quote the command and any path containin
 /repair --check "python3 -m unittest discover -s tests" parser.py handle an empty input file
 ```
 
-the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals and reports success when the target has changed and the supplied check exits zero. for python files, the model can work on named functions separately. the editor checks each proposed function and supplies the outer indentation for method edits. after saving a patch, a retry keeps accepted edits in other functions when the failing check identifies the affected code. rejected proposals remain eligible for retry. if the check gives no location, the harness can revisit every selected function. if the file changes in another terminal before verification, the harness reports the conflict in `/trace` and leaves the repair unverified. inspect `/trace` for check results and rejected edits. a failing repair leaves the last saved edit available for inspection with `/diff`.
+the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals. `verified` means the supplied check failed on the original file and passed on the saved edit. `check already passed` means it passed on both versions. use a check that exercises the requested behavior.
+
+for python files, the model can work on named functions separately. the editor checks each proposed function and supplies the outer indentation for method edits. after saving a patch, a retry keeps accepted edits in other functions when the failing check identifies the affected code. rejected proposals remain eligible for retry. if the check gives no location, the harness can revisit every selected function. if the file changes in another terminal before verification, the harness reports the conflict in `/trace` and leaves the repair unverified. inspect `/trace` for check results and rejected edits. a failing repair leaves the last saved edit available for inspection with `/diff`.
 
 for a `/repair` target up to 8 kibibytes, localmodel includes a numbered copy when it fits the available prompt budget. the repair-specific system instruction lets the model finish by submitting several line replacements together. localmodel verifies the source still matches, checks every range, and saves the changes in one write. larger files use the paged file tools.
 
@@ -214,7 +216,7 @@ for new checked repairs, the conversation retains the check command, whether it 
 
 if a request fails after a file write, the error names the last file written. the session retains that information for the next request. use `/diff` to inspect the current contents.
 
-if the model sends an empty reply immediately after a successful `write` or `edit`, localmodel asks once for a plain-text status report. it supplies the original request, recent tool records, and the saved operation, all excerpted to fit. tools are disabled for that report. `/trace` shows the recovery attempt. a second empty reply or a tool request ends the turn with an error.
+if the model sends an empty reply immediately after a successful `write` or `edit`, localmodel asks once for a plain-text status report. it supplies the original request, recent tool records, and the saved operation, all excerpted to fit. tools are disabled for that report. the transcript names the saved file and `/trace` records `completion unconfirmed`. a second empty reply or a tool request ends the turn with an error.
 
 after a successful `read`, an empty server reply gets one retry per tool loop. the retry uses the recorded read and the current permissions. it asks for the next json action in the prompt and leaves server-side json formatting off for that call. `/trace` includes the server’s finish reason when available.
 
