@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Validate model edits and writes that omit replacement text before dispatch. Explain the missing field and stop after three consecutive invalid replies.
 - Keep numbered edits available after a complete read of a small repair target. Validate the submission against that read.
 - Confirm the saved contents before reporting a named repair as complete. Record concurrent replacements in the request trace.
 - Keep named repairs from duplicating existing lines when an exact edit matches only part of the proposed block.

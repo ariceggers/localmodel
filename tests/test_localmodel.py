@@ -220,6 +220,33 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_incomplete_edit_and_write_requests_share_the_protocol_retry_limit(self):
+        path = self.work / "notes.txt"
+        path.write_text("keep\n")
+        memory = app.Conversation()
+        bad = [{"action": "edit", "path": path.name, "old": "keep"},
+               {"action": "write", "path": path.name, "text": None},
+               {"action": "edit", "path": path.name, "old": "keep"}]
+        with patch.object(app, "chat", side_effect=map(json.dumps, bad)) as chat, \
+                patch.object(app, "perform", wraps=app.perform) as perform, self.assertRaisesRegex(app.LauncherError, "three"):
+            app.workspace_request("model", self.root, None, memory, "/repair notes.txt update it")
+        self.assertEqual(chat.call_count, 3)
+        self.assertIn('"new"', chat.call_args_list[1].args[1][-1]["content"])
+        self.assertIn('"text"', chat.call_args_list[2].args[1][-1]["content"])
+        perform.assert_not_called()
+        self.assertEqual(path.read_text(), "keep\n")
+        self.assertEqual(sum(e.get("event") == "invalid reply" for e in memory.last_trace["events"]), 3)
+
+    def test_model_can_correct_a_missing_replacement_and_intentionally_remove_text(self):
+        path = self.work / "notes.txt"
+        path.write_text("old value\n")
+        edit = {"action": "edit", "path": path.name, "old": "old "}
+        replies = [edit, {**edit, "new": ""}, {"answer": "saved"}]
+        with patch.object(app, "chat", side_effect=map(json.dumps, replies)), patch.object(app, "perform", wraps=app.perform) as perform:
+            app.workspace_request("model", self.root, None, app.Conversation(), "/repair notes.txt remove the prefix")
+        self.assertEqual(perform.call_count, 1)
+        self.assertEqual(path.read_text(), "value\n")
+
     def test_identical_invalid_exact_edits_switch_once_to_the_current_function(self):
         path = self.work / "app.py"
         path.write_text("class Api:\n    def normalize(self, value):\n        return value\n")
