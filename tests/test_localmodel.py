@@ -625,6 +625,8 @@ class ReviewTests(unittest.TestCase):
                     return app.file_tool(self.root, {"action": "edit", "path": path.name, "old": old, "new": new}, {}, target)
                 with self.assertRaisesRegex(ValueError, "already present"):
                     edit("line two", eol + source)
+                with self.assertRaisesRegex(ValueError, "already present"):
+                    edit("header", "header\nline one\nline two\n")
                 self.assertEqual(path.read_bytes(), source.encode())
                 # An explicit duplication replaces the entire original block.
                 self.assertTrue(edit(source, source + eol + source)["changed"])

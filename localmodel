@@ -752,6 +752,10 @@ class RepeatedSyntaxError(LauncherError):
     """The same proposed file failed the Python compiler three times."""
 
 
+def normalize_newlines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 class EditPreview:
     def __init__(self, path):
         self.path = str(Path(path))
@@ -801,7 +805,7 @@ class EditPreview:
         start, end = self.lines[number]
         ending = re.match(r"\r\n|\r|\n", contents[end:end + 2])
         if ending:
-            new = new.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").replace("\n", ending[0])
+            new = normalize_newlines(new).removesuffix("\n").replace("\n", ending[0])
         return contents[:start] + new + contents[end:]
 
 
@@ -868,7 +872,7 @@ class RepairTarget(EditPreview):
                 # Preserve EOF and use nearby source line endings for inserted lines.
                 previous = lines[end - 2] if end > 1 else ""
                 sep = ending or previous[len(previous.rstrip("\r\n")):] or "\n"
-                replacement = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n")
+                replacement = normalize_newlines(text).removesuffix("\n")
                 parts.append(replacement.replace("\n", sep) + ending)
             consumed = end
         return "".join(parts + lines[consumed:])
@@ -876,16 +880,17 @@ class RepairTarget(EditPreview):
 
 def repeats_existing_lines(contents, position, old, new):
     """Check whether a multiline replacement supplies context already beside its match."""
-    before, match, after = new.partition(old)
-    before = before.lstrip("\r\n")
-    after = after.rstrip("\r\n")
-    if not match or not (before or after) or not re.search(r"[\r\n]", new.strip("\r\n")):
+    new = normalize_newlines(new)
+    before, match, after = new.partition(normalize_newlines(old))
+    before, after = before.lstrip("\n"), after.rstrip("\n")
+    if not match or not (before or after) or "\n" not in new.strip("\n"):
         return False
-    start = position - len(before)
-    end = position + len(old) + len(after)
-    return (contents.endswith(before, 0, position) and contents.startswith(after, position + len(old))
-            and (not before or start == 0 or contents[start - 1] in "\r\n")
-            and (not after or end == len(contents) or contents[end] in "\r\n"))
+    # Allow two source characters per newline (CRLF) and one for the outer line boundary.
+    end = position + len(old)
+    left = normalize_newlines(contents[max(0, position - 2 * len(before) - 1):position])
+    right = normalize_newlines(contents[end:end + 2 * len(after) + 1])
+    return ((not before or ("\n" + left).endswith("\n" + before))
+            and (not after or (right + "\n").startswith(after + "\n")))
 
 
 def apply_text_edit(contents, call, new, preview):
@@ -902,11 +907,12 @@ def apply_text_edit(contents, call, new, preview):
         if preview is not None:
             mismatch.recovery = preview.offer_lines(contents, mismatch.position, old)
         raise mismatch
+    candidate = contents.replace(old, new, 1)
     if isinstance(preview, RepairTarget) and repeats_existing_lines(contents, position, old, new):
-        preview.note_rejection(new, "overlapping edit")
+        preview.note_rejection(candidate, "overlapping edit")
         raise ValueError("The proposed block is already present at this match. Include the surrounding lines in "
                          "old and send their intended replacement in new.")
-    return contents[:position] + new + contents[position + len(old):]
+    return candidate
 
 
 def record_read(reads, key, offset, text, next_offset):
@@ -2095,7 +2101,7 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
         edits = proposal.get("edits") if isinstance(proposal, dict) else None
         if not isinstance(edits, list):
             raise ValueError("Supply a list of exact source replacements.")
-        code_lines = block.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        code_lines = normalize_newlines(block).split("\n")
         changes = {}
         for edit in edits:
             if not isinstance(edit, dict) or not isinstance(edit.get("code"), str):
@@ -2110,7 +2116,7 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
             i, = matches
             line = code_lines[i]
             indent = line[:len(line) - len(line.lstrip())]
-            insertion = edit["code"].replace("\r\n", "\n").replace("\r", "\n")
+            insertion = normalize_newlines(edit["code"])
             relative = textwrap.dedent(insertion).strip("\n")
             added = [indent + row if row.strip() else row for row in relative.split("\n")] if relative else []
             if mode == "before":
