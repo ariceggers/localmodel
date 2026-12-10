@@ -52,7 +52,7 @@ open a terminal in the project you want to work on and run `localmodel`. a promp
 | `/repair --check "command" file request` | run a bash check before editing and after each saved candidate. |
 | `/repair file request` | repair an existing file and verify that its contents changed. quote paths containing spaces. |
 | `/mcp`, `/mcp connect program [arg ...]`, `/mcp off` | inspect, connect, or disconnect a local tools server. |
-| `/shell on`, `/shell off` | start isolated bash or stop its jobs and disable it. |
+| `/shell ask`, `/shell on`, `/shell off` | approve each model bash command, allow commands for the session, or stop jobs and disable bash. |
 | `/bench [runs] [report]` | benchmark the selected model in disposable projects. |
 | `/version`, `/update [version]` | print the launcher version or install a release. restart after updating. |
 | `/help`, `/exit` | list commands or leave the launcher. |
@@ -169,7 +169,7 @@ the server runs inside the same bubblewrap profile as a shell job. it can edit t
 for an ordinary chat turn, the launcher sends your input as a user message. its instructions go in a separate system message before the conversation history. when the model calls a tool, the launcher sends the result back in a follow-up message. the chat instructions live in two strings in the [launcher source](./localmodel).
 
 - `SYSTEM` tells the model how to inspect files, request tools with json, and return a final answer.
-- `SHELL_INSTRUCTIONS` adds the bash, poll, and stop actions when you enable bash with `/shell on` or `--shell`. in file-only mode the launcher tells the model it has no shell tool.
+- `SHELL_INSTRUCTIONS` adds the bash, poll, and stop actions when you enable bash. `/shell ask` also tells the model that each bash command needs approval. in file-only mode the launcher tells the model it has no shell tool.
 
 at `you>`, enter `/prompt` to see the system message for the next ordinary request, including project guidance and connected mcp tools. to inspect both source strings from your terminal, run this command.
 
@@ -223,6 +223,10 @@ each interactive session appends model-visible messages, tool calls, tool result
 before each chat step, including after a tool result, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, it reports compaction and asks the local model to summarize older messages. if the model returns an empty or malformed summary, the launcher keeps excerpts of those messages. the chat continues with those notes, recent messages, and the active request. long individual messages can be excerpted for inference. the full transcript stays on disk. summaries can miss details.
 
 ## bash jobs
+
+enter `/shell ask` at the chat prompt to review each new bash command the model proposes. the terminal shows the whole command with control characters escaped. type `y` or `yes` to run it once. enter or ctrl+c declines and returns you to the prompt. `/trace` records the decision. approval requires interactive input and output.
+
+this setting covers the model’s bash tool. commands you type with `/run` or supply to `/repair --check` run directly. file edits and connected mcp tools have their own permissions. after reopening a saved session, enter `/shell ask` to enable approvals again.
 
 on ubuntu, install bubblewrap with `sudo apt install bubblewrap`. add `ripgrep` if you want the `rg` shell command. on systems with codex installed, the launcher can also use its bundled bubblewrap executable. run the isolation and model checks before opening shell chat.
 

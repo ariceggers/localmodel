@@ -1225,6 +1225,51 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual((self.work / "result").read_text(), "ready")
         self.pull.assert_not_called()
 
+    def test_shell_ask_grants_one_command_and_stops_on_the_next_denial(self):
+        command = "printf x >> count"
+        self.replies = iter([{"action": "shell", "command": command},
+                             {"action": "shell", "command": command, "approved": True, "user_command": True}])
+        prompts = iter(["/shell ask", "run the command twice", "yes", "n", "/trace", "/exit"])
+        with patch("sys.argv", ["localmodel", "-m", self.model]), \
+                patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                patch.object(app.sys.stdin, "isatty", return_value=True), \
+                patch.object(app.sys.stdout, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=lambda _: next(prompts)) as terminal:
+            app.main()
+        approvals = [c.args[0] for c in terminal.call_args_list if "Run once?" in c.args[0]]
+        self.assertEqual(len(approvals), 2)
+        self.assertTrue(all(ascii(command) in p for p in approvals))
+        self.assertEqual((self.work / "count").read_text(), "x")
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "shell command not approved")
+            events = memory.last_trace["events"]
+            self.assertEqual([e["decision"] for e in events if "decision" in e], ["approved", "denied"])
+            self.assertIn("not run", memory.messages[-1]["content"])
+        self.replies = iter([{"action": "shell", "command": command}, {"answer": "shell disabled"}])
+        self.launch("--resume", prompts=["try again", "/exit"])
+        self.assertIn("Shell tools require", self.messages[-1][-1]["content"])
+        self.assertEqual((self.work / "count").read_text(), "x")
+
+    def test_shell_ask_with_piped_input_preserves_the_next_manual_command(self):
+        self.replies = iter([{"action": "shell", "command": "touch forbidden"}])
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                patch.object(app.sys.stdin, "isatty", return_value=False):
+            self.launch("-m", self.model, prompts=["/shell ask", "try the model command",
+                                                   "/run printf manual > marker", "/exit"])
+        self.assertFalse((self.work / "forbidden").exists())
+        self.assertEqual((self.work / "marker").read_text(), "manual")
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "shell command not approved")
+            self.assertIn("no terminal", [e.get("decision") for e in memory.last_trace["events"]])
+
+    def test_shell_ask_can_be_switched_off_for_an_active_shell(self):
+        self.replies = iter([{"action": "shell", "command": "touch enabled"}, {"answer": "done"}])
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check") as check, \
+                patch.object(app.sys.stdin, "isatty", return_value=False):
+            self.launch("-m", self.model, prompts=["/shell ask", "/shell on", "run the command", "/exit"])
+        check.assert_called_once()
+        self.assertTrue((self.work / "enabled").exists())
+
     def test_first_pull_chat_and_cached_relaunch(self):
         self.replies = iter([{"action": "write", "path": "hello.txt", "text": "hi"},
                              {"action": "read", "path": "hello.txt"}, {"answer": "It says hi."}])
@@ -1774,6 +1819,20 @@ class ShellTests(unittest.TestCase):
             last = shell.action({"action": "shell", "command": "sleep 60"}, wait=0)
             shell.close()
             self.assertTrue(shell.jobs[last["job"]].done.is_set())
+
+    def test_shell_approval_escapes_controls_and_denies_incomplete_input(self):
+        command = "echo 'line one\nline two\x1b[2J'"
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                contextlib.closing(app.ShellSession(self.root)) as shell, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(app.sys.stdin, "isatty", return_value=True), patch.object(app.sys.stdout, "isatty", return_value=True):
+            shell.ask = True
+            for answer in ("", "y extra", EOFError(), KeyboardInterrupt()):
+                with self.subTest(answer=answer), patch("builtins.input", side_effect=[answer]) as terminal:
+                    with self.assertRaises(app.ShellCommandNotApproved):
+                        shell.action({"action": "shell", "command": command})
+                    self.assertIn(ascii(command), terminal.call_args.args[0])
+                    self.assertNotIn("\x1b", terminal.call_args.args[0])
+                    self.assertFalse(shell.jobs)
 
     def test_real_sandbox(self):
         try:
