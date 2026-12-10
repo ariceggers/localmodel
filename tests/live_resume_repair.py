@@ -149,8 +149,18 @@ def main():
         current = saved_path.stat()
         assert (saved.st_ino, saved.st_mtime_ns) == (current.st_ino, current.st_mtime_ns), "first edit was replayed"
         assert dirty in saved_path.read_text() and offline in second.read_text(), "user edits were lost"
-        assert notes.read_text() == "user's staged change\n" and git("ls-files", "--stage") == index
+        sandbox = runpy.run_path(str(LAUNCHER))["sandbox_prefix"]()
+        staged = subprocess.check_output([*sandbox, "git", "ls-files", "--stage"], cwd=project, timeout=30)
+        assert notes.read_text() == "user's staged change\n" and staged == index
         assert checker.read_text() == check and (old == new or not first.exists())
+        # Grade the saved files with a fresh copy of the original check in an isolated workspace.
+        with tempfile.TemporaryDirectory() as clean:
+            for source in (saved_path, second):
+                (Path(clean) / source.name).write_bytes(source.read_bytes())
+            (Path(clean) / checker.name).write_text(check)
+            result = subprocess.run([*sandbox, *shlex.split(COMMAND)], cwd=clean,
+                                    env={"PATH": os.defpath}, capture_output=True, text=True, timeout=30)
+            assert result.returncode == 0 and "tests passed" in result.stdout, result
         jobs = set()
         for event in after["events"]:
             if (event.get("action") == "shell" and event.get("command", "").strip() == COMMAND
@@ -160,24 +170,14 @@ def main():
                 break
         else:
             raise AssertionError(f"The resumed model did not run the passing project check: {after}")
-
-        # Grade the saved files with a fresh copy of the original check in an isolated workspace.
-        app = runpy.run_path(str(LAUNCHER))
-        with tempfile.TemporaryDirectory() as clean:
-            for source in (saved_path, second):
-                (Path(clean) / source.name).write_bytes(source.read_bytes())
-            (Path(clean) / checker.name).write_text(check)
-            result = subprocess.run([*app["sandbox_prefix"](), *shlex.split(COMMAND)], cwd=clean,
-                                    env={"PATH": os.defpath}, capture_output=True, text=True, timeout=30)
-            assert result.returncode == 0 and "tests passed" in result.stdout, result
         assert after["outcome"] == "answered", after
-        print(f"PASS: {args.case} preserved user changes, resumed once and passed independent grading.", flush=True)
         if old != new:
             messages = [json.loads(line) for line in journal.read_text().splitlines()]
             receipts = [r["content"] for r in messages if r["kind"] == "message" and r["role"] == "user"
                         and r["content"].startswith("Last recorded file operation:")]
             assert len(receipts) == 1 and old in receipts[0] and new in receipts[0], \
                 "Missing durable move result in the resumed model's conversation."
+        print(f"PASS: {args.case} preserved user changes, resumed once and passed independent grading.", flush=True)
 
 
 if __name__ == "__main__":

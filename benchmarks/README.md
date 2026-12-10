@@ -66,3 +66,14 @@ to measure the checked repair on fresh drafts, use the same paired command with 
 ```bash
 python3 benchmarks/compare_aider.py --check-feedback --feedback-pairs 3 --model qwen2.5-coder:7b
 ```
+
+## interrupt and resume a dirty project
+
+run these from the checkout with git, bubblewrap, and a model already loaded on a compatible server. the default endpoint is ollama on port 11434. each case creates a temporary git repository. the protocol and settings cases interrupt inference after the first edit. the rename case stops the process after the move reaches the journal. each case changes the second file while the launcher is closed, resumes in a new process, checks the index and user edits, and independently grades the saved files.
+
+```bash
+model='hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M'
+for task in protocol settings rename; do
+  python3 tests/live_resume_repair.py "$model" --case "$task" || exit 1
+done
+```

@@ -1255,24 +1255,31 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("interrupted", str(calls[-1]["messages"]))
         self.assertEqual(calls[-1]["messages"][-1]["content"], "leave the marker alone")
 
-    def test_resume_recovers_a_journaled_write_after_the_process_died_before_its_tool_message(self):
-        first = self.work / "encoder.py"
-        second = self.work / "decoder.py"
+    def crash_after_journaled_tool(self, call, prompt):
+        before = set(app.session_paths(app.sessions_dir()))
         pid = os.fork()
         if pid == 0:
             try:
                 add = app.Conversation.add
                 def interrupt(memory, role, content):
-                    if role == "user" and content.startswith("Tool result:") and first.exists():
+                    if role == "user" and content.startswith("Tool result:"):
                         os._exit(42)
                     return add(memory, role, content)
-                self.replies = iter([{"action": "write", "path": first.name, "text": "v2"}])
+                self.replies = iter([call])
                 with patch.object(app.Conversation, "add", interrupt):
-                    self.launch("-m", self.model, prompts=["update encoder.py, then decoder.py"])
+                    self.launch("-m", self.model, prompts=[prompt])
             finally:
                 os._exit(1)
         _, status = os.waitpid(pid, 0)
         self.assertEqual(os.waitstatus_to_exitcode(status), 42)
+        session_path, = set(app.session_paths(app.sessions_dir())) - before
+        return session_path.stem
+
+    def test_resume_recovers_a_journaled_write_after_the_process_died_before_its_tool_message(self):
+        first = self.work / "encoder.py"
+        second = self.work / "decoder.py"
+        self.crash_after_journaled_tool({"action": "write", "path": first.name, "text": "v2"},
+                                        "update encoder.py, then decoder.py")
         self.assertEqual(first.read_text(), "v2")
         first.write_text("v2 with a later change")
         self.assertFalse(second.exists())
@@ -1286,8 +1293,33 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(first.read_text(), "v2 with a later change")
         self.assertEqual(second.read_text(), "v2")
 
+    def test_resume_delivers_completed_move_mkdir_and_delete_results_once(self):
+        for action in ("move", "mkdir", "delete"):
+            with self.subTest(action=action):
+                path = "from.txt" if action == "move" else action + "-target"
+                call = {"action": action, "path": path}
+                if action == "move":
+                    call["to"] = "renamed.txt"
+                if action != "mkdir":
+                    (self.work / path).write_text("user's data")
+                name = self.crash_after_journaled_tool(call, "Perform the requested " + action)
+                for _ in range(2):
+                    with app.session(name) as memory:
+                        notes = [m["content"] for m in memory.messages
+                                 if m["role"] == "user" and m["content"].startswith("Last recorded file operation:")]
+                        self.assertEqual(len(notes), 1)
+                        self.assertIn(action, notes[0])
+                        self.assertIn(repr(path), notes[0])
+                        if action == "move":
+                            self.assertIn(repr(call["to"]), notes[0])
+                self.assertEqual((self.work / path).exists(), action == "mkdir")
+                if action == "move":
+                    self.assertEqual((self.work / call["to"]).read_text(), "user's data")
+
     def test_resume_does_not_report_failed_or_unconfirmed_edits_as_saved(self):
         for steps in ([], [{"action": "write", "path": "encoder.py", "error": "stale read"}],
+                      [{"action": "move", "path": "old", "to": "new", "error": "file exists"}],
+                      [{"action": "move", "path": "old"}],
                       [{"action": "submit", "path": "encoder.py", "changed": False}]):
             with self.subTest(steps=steps):
                 with app.session() as memory:

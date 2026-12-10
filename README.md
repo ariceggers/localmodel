@@ -210,7 +210,7 @@ resume opens the saved session locally. you can read `/trace` and `/diff` while 
 
 press ctrl+c while waiting for a model reply to return to the same prompt. `/trace` shows which tools already ran, and `/diff` shows saved changes. enter a new instruction to continue. use `/jobs` to inspect shell jobs that are still running.
 
-if the launcher stops after recording a completed file edit but before adding its result to the conversation, resume adds the recorded path and operation to the conversation once. the next request can check the current file, including any changes you made while the launcher was closed.
+if the launcher stops after recording a write, edit, move, deletion, or directory creation but before delivering its result, resume adds the operation to the conversation once. a move includes both paths. the next request can check the workspace for changes you made while the launcher was closed.
 
 for new checked repairs, the conversation retains the check command, whether it ran on the original file or a saved edit, and an excerpt of its output. if the launcher stops during a check, its result stays pending in the transcript. you can ask what happened after resuming. a recorded pass applies to the file as it existed when the check ran.
 
