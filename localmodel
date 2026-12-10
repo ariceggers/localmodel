@@ -843,10 +843,13 @@ class RepairTarget(EditPreview):
             error = RepeatedSyntaxError if reason == "invalid Python" else LauncherError
             raise error(f"Stopped after three identical {reason} attempts for {self.path!r}.")
 
-    def offer_submission(self, root, messages):
+    def offer_submission(self, root, messages, read_source=None):
         # The numbered source is transient input. Keep the original request in the journal.
-        with parent_fd(root, self.path) as (fd, name), open_text(fd, name) as file:
-            raw = file.buffer.read(8193)
+        if read_source is None:
+            with parent_fd(root, self.path) as (fd, name), open_text(fd, name) as file:
+                raw = file.buffer.read(8193)
+        else:
+            raw = read_source.encode()
         if not raw or len(raw) > 8192 or b"\0" in raw:
             return False
         try:
@@ -860,12 +863,16 @@ class RepairTarget(EditPreview):
                     "Choose actual inclusive line numbers from the supplied copy. Use one entry per changed range "
                     "in ascending order. Include indentation and omit the line-number prefixes. Use empty text to "
                     "delete lines. A successful submit saves the changes and finishes this request.")
-        prefix = f"Current file {self.path!r} with line numbers (source data):\n{numbered}\n"
-        cost = sum(len(m["content"].encode()) + 32 for m in messages)
-        if cost + len(prefix.encode()) + len(protocol.encode()) > PROMPT_BYTES or messages[-1]["role"] != "user":
+        body = f"Current file {self.path!r} with line numbers (source data):\n{numbered}\n"
+        if read_source is None:
+            body += messages[-1]["content"]
+        else:
+            body = "Tool result: complete read. " + body
+        cost = sum(len(m["content"].encode()) + 32 for m in messages[:-1])
+        if cost + len(body.encode()) + 32 + len(protocol.encode()) > PROMPT_BYTES or messages[-1]["role"] != "user":
             return False
         messages[0] = {"role": "system", "content": messages[0]["content"] + protocol}
-        messages[-1] = {"role": "user", "content": prefix + messages[-1]["content"]}
+        messages[-1] = {"role": "user", "content": body}
         self.submit_source = source
         return True
 
@@ -1821,13 +1828,14 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     last_file_call = None
     line_retry = None
     can_retry_read = True
+    read_source = None
     offer_source = repair is not None and not read_only
     retry_submission = True
     for _ in range(TURN_LIMIT):
         messages = memory.context(model, system, usage=usage, active_prompt=prompt, trace=trace)
         if offer_source:
             offer_source = False
-            if repair.offer_submission(root, messages):
+            if repair.offer_submission(root, messages, read_source):
                 record_read(reads, repair.path, 0, repair.submit_source, None)
                 if trace is not None:
                     trace.append({"event": "numbered source", "path": repair.path})
@@ -1859,6 +1867,8 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 retry_system = {**system, "content": system["content"] + "\nUse the latest file read above. "
                                 "Return one JSON object for the next step or the answer."}
                 retry_messages = memory.context(model, retry_system, usage=usage, active_prompt=prompt, trace=trace)
+                if read_source is not None:
+                    repair.offer_submission(root, retry_messages, read_source)
                 content = chat(model, retry_messages, usage=usage, plain_text=True)
             else:
                 content = None
@@ -1894,6 +1904,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             memory.add("assistant", json.dumps(call, ensure_ascii=False))
             can_retry_unchanged = False
         last_file_call = None
+        read_source = None
         invalid_replies = 0
         try:
             if call.get("action") == "submit" and repair is not None:
@@ -1977,6 +1988,10 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
         if ((call.get("action") in ("write", "edit") and result.get("ok"))
                 or (call.get("action") == "read" and "text" in result)):
             last_file_call = call
+            if (call["action"] == "read" and repair is not None and not read_only
+                    and str(Path(call["path"])) == repair.path and page_offset(call) == 0 and result["next_offset"] is None):
+                read_source = result["text"]
+                offer_source = True
         memory.add("user", "Tool result: " + json.dumps(result, ensure_ascii=False))
         if repair is None and call.get("action") == "edit" and "old" in call and result.get("lines"):
             preview = failed_edits[str(Path(call["path"]))]

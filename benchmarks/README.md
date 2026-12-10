@@ -73,6 +73,8 @@ the runner reinserts each valid submission into the historical launcher and exec
 
 to measure the checked repair on fresh drafts, use the same paired command with `--check-feedback`. only the feedback arm can rerun the public example while editing. the control gets the same draft. both are graded against the same private tests. the report records which mode was used.
 
+use `--case resume-operations` with either feedback mode to test recovery after an interrupted filesystem operation. its public example creates a directory and checks whether reopening the session reports it. private grading also covers moves, deletion, duplicate delivery, and incomplete operations.
+
 ```bash
 python3 benchmarks/compare_aider.py --check-feedback --feedback-pairs 3 --model qwen2.5-coder:7b
 ```

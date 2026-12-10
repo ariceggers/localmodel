@@ -532,6 +532,32 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(memory.last_trace["outcome"], "answered")
         self.assertTrue(memory.last_trace["events"][-1]["changed"])
 
+    def test_full_target_read_keeps_numbered_edits_available_against_the_bytes_read(self):
+        source = self.work / "value.py"
+        source.write_bytes(b"def fetch():\r\n    return 1\r\n")
+        read = {"action": "read", "path": "./value.py", "offset": None}
+        submit = {"action": "submit", "edits": [{"start": 2, "end": 2, "text": "    return 7"}]}
+        for concurrent in (False, True):
+            with self.subTest(concurrent=concurrent):
+                source.write_bytes(b"def fetch():\r\n    return 1\r\n")
+                memory = app.Conversation()
+                replies = iter((read, submit, {"answer": "Stopped."}))
+                def chat(model, messages, **kwargs):
+                    call = next(replies)
+                    if call is read:
+                        source.write_bytes(b"def fetch():\r\n    return 3\r\n")
+                    if call is submit:
+                        self.assertIn('"action":"submit"', messages[0]["content"])
+                        self.assertIn("2|    return 3", messages[-1]["content"])
+                        self.assertEqual(messages[-1]["content"].count("return 3"), 1)
+                        if concurrent:
+                            source.write_bytes(b"def fetch():\r\n    return 5\r\n")
+                    return json.dumps(call)
+                with patch.object(app, "chat", side_effect=chat):
+                    app.workspace_request("demo", self.root, None, memory, "/repair value.py update the return value")
+                self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed" if concurrent else "answered")
+                self.assertEqual(source.read_bytes(), b"def fetch():\r\n    return %d\r\n" % (5 if concurrent else 7))
+
     def test_repair_submission_is_atomic_and_rejects_stale_or_unseen_source(self):
         source = self.work / "focus.py"
         source.write_text("x = 1\ny = 2\n")

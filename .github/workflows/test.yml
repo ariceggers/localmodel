@@ -3,6 +3,31 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  distro:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'fedora:43']
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install distribution packages
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update && apt-get install -y python3 git bubblewrap
+          else
+            dnf -y install python3 git bubblewrap
+          fi
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Exercise the launcher with the distribution Python
+        run: |
+          python3 --version
+          ./localmodel --version
+          python3 -B -m unittest discover -s tests -v
+
   linux:
     runs-on: ubuntu-24.04
     steps:

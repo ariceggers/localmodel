@@ -124,7 +124,7 @@ the check runs in a bubblewrap shell in the workspace, including when interactiv
 
 for python files, a checked repair can retry individual functions. an external edit during verification leaves the repair unverified. use `/trace` for check results and rejected edits, and `/diff` to inspect the last saved change.
 
-for a `/repair` target up to 8 kibibytes, the model can submit several numbered ranges in one write when the source fits in context. localmodel checks each range against the displayed file. larger files use paged reads.
+for a `/repair` target up to 8 kibibytes, the model can submit several numbered ranges in one write when the source fits in context. a complete single-page read refreshes those line numbers. localmodel checks each range against the displayed file before saving. larger files use paged reads.
 
 before reporting a saved repair, localmodel compares the target on disk with the contents its file tools wrote. if another writer replaced the file, `/trace` reports `completion unconfirmed`. if the file returned to its starting contents, it reports `unchanged`.
 

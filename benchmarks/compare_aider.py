@@ -88,9 +88,31 @@ assert actual == "", f"expected an empty string, got {actual!r}"
 print("PASS")
 '''
 
+RESUME_EXAMPLE = '''import os
+from runpy import run_path
 
-def public_example(source):
-    with app.bench_workspace({"localmodel": source, "public_example.py": PUBLIC_EXAMPLE}) as root:
+app = run_path("localmodel")
+session = app["session"]
+with session() as chat:
+    chat.record({"kind": "start", "workspace": os.getcwd(), "model": "example", "version": 1})
+    folder = "build-cache"
+    os.mkdir(folder)
+    step = app["tool_event"]({"action": "mkdir", "path": folder}, {"ok": True})
+    chat.record({"kind": "trace", "partial": "step", "request": "create the cache",
+                 "events": [step], "outcome": "completion unconfirmed", "usage": {}})
+    session_id = chat.journal_path.stem
+# The directory exists and the operation was recorded, but chat never received the tool result.
+with session(session_id) as resumed:
+    notes = [m["content"] for m in resumed.messages if m["role"] == "user"]
+    assert any(folder in note for note in notes), f"recorded {step!r}; messages on resume: {notes!r}"
+print("PASS")
+'''
+
+PUBLIC_EXAMPLES = {"context-budget": PUBLIC_EXAMPLE, "resume-operations": RESUME_EXAMPLE}
+
+
+def public_example(source, issue):
+    with app.bench_workspace({"localmodel": source, "public_example.py": PUBLIC_EXAMPLES[issue.name]}) as root:
         with closing(app.ShellSession(root)) as shell:
             result = shell.action({"action": "shell", "command": "/usr/bin/python3 -I -B public_example.py"}, wait=5)
     if result["state"] == "running":
@@ -169,7 +191,7 @@ def grade(source, tests, names):
     return ("pass" if passed else "fail"), output
 
 
-def local_worker(model, trace_path, timeout, *, checked=False):
+def local_worker(model, trace_path, timeout, *, checked_issue=None):
     # This process serves a single trial. Its parent enforces the total wall-clock limit.
     app.api = partial(app.api, timeout=timeout)
     root = os.open(".", app.DIRECTORY)
@@ -182,8 +204,8 @@ def local_worker(model, trace_path, timeout, *, checked=False):
         save_progress()
         try:
             prompt = sys.stdin.read()
-            if checked:
-                issue = next(i for i in ISSUES if i.name == "context-budget")
+            if checked_issue:
+                issue = next(i for i in ISSUES if i.name == checked_issue)
                 original = git("show", issue.fix + "^:localmodel")
                 def check():
                     draft = app.bench_read(root, "focus.py")
@@ -191,9 +213,9 @@ def local_worker(model, trace_path, timeout, *, checked=False):
                         submitted = apply_edit(original, draft, issue.symbols)
                     except (ValueError, SyntaxError, RecursionError) as exc:
                         return False, f"Cannot reconstruct the public example: {exc}"
-                    return public_example(submitted)
+                    return public_example(submitted, issue)
                 outcome = app.checked_repair("ollama:" + model, root, app.Conversation(), "focus.py",
-                                             prompt, check, trace, usage, check_source=PUBLIC_EXAMPLE)
+                                             prompt, check, trace, usage, check_source=PUBLIC_EXAMPLES[issue.name])
             else:
                 answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), prompt,
                                       trace=trace, usage=usage, repair_file="focus.py")
@@ -256,8 +278,8 @@ def regrade(issue, path):
         print(f"Reconstruction failed: {app.terminal_text(str(exc))}")
         return False
     public_passed = True
-    if issue.name == "context-budget":
-        public_passed, log = public_example(submitted)
+    if issue.name in PUBLIC_EXAMPLES:
+        public_passed, log = public_example(submitted, issue)
         print(f"Public example: {'PASS' if public_passed else 'FAIL'}\n{app.terminal_text(log)}", flush=True)
     status, log = grade(submitted, tests, issue.tests)
     print(f"Private tests: {status.upper()}\n{app.terminal_text(log)}", flush=True)
@@ -271,9 +293,15 @@ def verify(issues):
         if status != "fail" or "FAIL: " + issue.tests[0].split(".")[-1] not in before:
             raise RuntimeError(f"{issue.name}: baseline did not reproduce the expected failing assertion\n{before}")
         reference = focus(git("show", issue.fix + ":localmodel"), issue.symbols)
-        status, after = grade(apply_edit(baseline, reference, issue.symbols), tests, issue.tests)
+        fixed = apply_edit(baseline, reference, issue.symbols)
+        status, after = grade(fixed, tests, issue.tests)
         if status != "pass":
             raise RuntimeError(f"{issue.name}: reference repair failed\n{after}")
+        if issue.name in PUBLIC_EXAMPLES:
+            before_ok, before_log = public_example(baseline, issue)
+            after_ok, after_log = public_example(fixed, issue)
+            if before_ok or "AssertionError" not in before_log or not after_ok:
+                raise RuntimeError(f"{issue.name}: invalid public control\n{before_log}\n{after_log}")
         print(f"{issue.name}: baseline fails, reference passes", flush=True)
 
 
@@ -296,6 +324,8 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
         if tool == "localmodel":
             mode = "--checked-worker" if checked else "--local-worker"
             command = [sys.executable, str(SCRIPT), mode, model, str(trace_path.resolve()), str(timeout)]
+            if checked:
+                command.append(issue.name)
         else:
             aid_model = "ollama_chat/" + model
             settings = area / "settings.json"
@@ -359,7 +389,7 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
             entry.update(pair=pair, condition=condition, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
                          public_passed=None)
             if submitted is not None:
-                entry["public_passed"], feedback = public_example(submitted)
+                entry["public_passed"], feedback = public_example(submitted, issue)
                 (output / folder / "public.log").write_text(feedback + "\n", encoding="utf-8")
         status = entry["agent_status"]
         if entry.get("outcome") and entry["outcome"] != "answered":
@@ -382,7 +412,7 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         folder.mkdir()
         (folder / "focus.py").write_bytes(draft.encode("utf-8"))
         private_status, private_log = grade(submitted, tests, issue.tests)
-        public_passed, observation = public_example(submitted)
+        public_passed, observation = public_example(submitted, issue)
         (folder / "tests.log").write_text(private_log, encoding="utf-8")
         observation += "\n"
         (folder / "public.log").write_text(observation, encoding="utf-8")
@@ -402,7 +432,7 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
                 print(f"  Pair {pair} incomplete: the draft did not finish or could not be graded.", flush=True)
                 continue
             observation = (output / draft_dir / "public.log").read_text(encoding="utf-8")
-        feedback = ("\nThis public example was run on your starting draft:\n" + PUBLIC_EXAMPLE
+        feedback = ("\nThis public example was run on your starting draft:\n" + PUBLIC_EXAMPLES[issue.name]
                     + "\nObserved result (program output):\n" + observation)
         for condition in (("control", "feedback") if pair % 2 else ("feedback", "control")):
             attempt(prefix + condition, draft, pair=pair, condition=condition,
@@ -433,14 +463,14 @@ def main():
     parser.add_argument("--tool", choices=("localmodel", "aider"), help="Run only this client (default: both).")
     parser.add_argument("--case", choices=[issue.name for issue in ISSUES], help="Run one issue.")
     parser.add_argument("--feedback-pairs", type=int, metavar="N",
-                        help="Compare N matched context-budget revisions with and without public test feedback (default client: localmodel).")
+                        help="Compare N matched revisions with and without a public example (default case: context-budget).")
     parser.add_argument("--pair-start", type=int, metavar="N", help="First pair number when distributing a feedback experiment.")
     parser.add_argument("--replay-draft", type=Path, metavar="FILE",
                         help="Start all feedback pairs from the same saved focus.py and rerun its public example.")
     parser.add_argument("--check-feedback", action="store_true",
                         help="Use a live public check on the feedback arm; keep the draft and control unchanged.")
     parser.add_argument("--checked-repair", type=Path, metavar="FILE",
-                        help="Run one verified localmodel repair on a saved context-budget candidate, then grade privately.")
+                        help="Run a checked localmodel repair on a saved candidate, then grade privately.")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
@@ -455,9 +485,9 @@ def main():
         parser.error("--check-feedback requires --feedback-pairs with localmodel.")
     if args.checked_repair is not None:
         if (args.feedback_pairs is not None or args.replay_draft is not None or args.verify
-                or args.tool not in (None, "localmodel") or args.case not in (None, "context-budget")):
-            parser.error("--checked-repair runs one localmodel context-budget repair.")
-        args.case = "context-budget"
+                or args.tool not in (None, "localmodel") or (args.case and args.case not in PUBLIC_EXAMPLES)):
+            parser.error("--checked-repair requires localmodel and a case with a public example.")
+        args.case = args.case or "context-budget"
         args.tool = "localmodel"
     if args.replay_draft is not None and args.feedback_pairs is None:
         parser.error("--replay-draft needs --feedback-pairs.")
@@ -465,9 +495,9 @@ def main():
         parser.error("--pair-start needs a positive number and --feedback-pairs.")
     pair_numbers = None
     if args.feedback_pairs is not None:
-        if args.feedback_pairs < 1 or args.case not in (None, "context-budget") or args.verify:
-            parser.error("--feedback-pairs needs a positive count and the context-budget case in inference mode.")
-        args.case = "context-budget"
+        if args.feedback_pairs < 1 or (args.case and args.case not in PUBLIC_EXAMPLES) or args.verify:
+            parser.error("--feedback-pairs needs a positive count and a case with a public example in inference mode.")
+        args.case = args.case or "context-budget"
         args.tool = args.tool or "localmodel"
         first = args.pair_start or 1
         pair_numbers = range(first, first + args.feedback_pairs)
@@ -520,7 +550,7 @@ def main():
         report["checked_feedback"] = args.check_feedback
         report["feedback_pairs"] = args.feedback_pairs
         report["pair_start"] = pair_numbers.start
-        (output / "public_example.py").write_text(PUBLIC_EXAMPLE, encoding="utf-8")
+        (output / "public_example.py").write_text(PUBLIC_EXAMPLES[args.case], encoding="utf-8")
     app.save_text(report_file, json.dumps(report, indent=2) + "\n")
     print(f"Results: {output.resolve()}", flush=True)
     if args.checked_repair is not None:
@@ -533,7 +563,7 @@ def main():
         entry.update(base_commit=parent, reference_commit=issue.fix, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
                      public_passed=None)
         if submitted is not None:
-            entry["public_passed"], log = public_example(submitted)
+            entry["public_passed"], log = public_example(submitted, issue)
             (folder / "public.log").write_text(log + "\n")
         report["trials"].append(entry)
         app.save_text(report_file, json.dumps(report, indent=2) + "\n")
@@ -581,8 +611,10 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 5 and sys.argv[1] in ("--local-worker", "--checked-worker"):
-            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]), checked=sys.argv[1] == "--checked-worker"))
+        if len(sys.argv) == 5 and sys.argv[1] == "--local-worker":
+            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4])))
+        if len(sys.argv) == 6 and sys.argv[1] == "--checked-worker" and sys.argv[5] in PUBLIC_EXAMPLES:
+            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]), checked_issue=sys.argv[5]))
         main()
     except (app.LauncherError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"compare_aider: {exc}")
