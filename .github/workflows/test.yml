@@ -5,28 +5,55 @@ permissions:
 jobs:
   distro:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        image: ['debian:12', 'fedora:43']
-    container: ${{ matrix.image }}
+        include:
+          - image: debian:12
+            runner: ubuntu-22.04
+          - image: fedora:43
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      IMAGE: ${{ matrix.image }}
     steps:
-      - name: Install distribution packages
-        run: |
-          if command -v apt-get >/dev/null; then
-            apt-get update && apt-get install -y python3 git bubblewrap
-          else
-            dnf -y install python3 git bubblewrap
-          fi
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Exercise the launcher with the distribution Python
+      - name: Prepare the distribution filesystem
         run: |
+          docker build --build-arg IMAGE="$IMAGE" -t localmodel-distro - <<'EOF'
+          ARG IMAGE
+          FROM ${IMAGE}
+          RUN if command -v apt-get >/dev/null; then apt-get update && apt-get install -y python3 git bubblewrap util-linux; else dnf -y install python3 git bubblewrap util-linux-core; fi
+          EOF
+          container=$(docker create localmodel-distro /bin/true)
+          mkdir "$RUNNER_TEMP/rootfs"
+          docker export "$container" | sudo tar -x -C "$RUNNER_TEMP/rootfs"
+      - name: Require live shell and namespace tests using distribution packages
+        run: |
+          # Give Bubblewrap a real filesystem root and its own mount tree on this disposable VM.
+          sudo unshare --mount --propagation private bash -se -- "$RUNNER_TEMP/rootfs" "$GITHUB_WORKSPACE" <<'EOF'
+          rootfs=$1
+          mount --bind "$rootfs" "$rootfs"
+          mkdir -p "$rootfs/src" "$rootfs/oldroot"
+          mount --bind "$2" "$rootfs/src"
+          mount -o remount,bind,ro "$rootfs/src"
+          mount -t proc proc "$rootfs/proc"
+          mount --rbind /dev "$rootfs/dev"
+          cd "$rootfs"
+          pivot_root . oldroot
+          cd /
+          umount -l /oldroot
+          cd /src
+          uname -r
+          cat /etc/os-release
           python3 --version
+          bwrap --version
           ./localmodel --version
-          python3 -B -m unittest discover -s tests -v
+          LOCALMODEL_REQUIRE_SANDBOX_TEST=1 python3 -B -m unittest discover -s tests -v
+          EOF
 
   linux:
     runs-on: ubuntu-24.04

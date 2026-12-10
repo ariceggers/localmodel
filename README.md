@@ -14,6 +14,8 @@ a linux terminal coding harness for local models. open it in a project to inspec
 | change review | git 2.31+ and a git working tree. model-based review also needs a working inference backend. |
 | optional mcp tools | the shell dependencies above and an installed stdio server that can run inside the project sandbox. |
 
+ci runs the file, session, and shell isolation tests on ubuntu 24.04 and in debian 12 and fedora 43 userspaces on hosted linux kernels. gpu offload is checked on the machine running the model.
+
 ## install
 
 install the prerequisites for your distribution. for nvidia on wsl2, install the gpu driver on windows first. on native linux, use the driver for your distribution. check gpu visibility with `nvidia-smi`. [wsl gpu setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl)
