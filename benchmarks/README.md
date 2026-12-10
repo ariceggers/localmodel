@@ -40,7 +40,7 @@ results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in 
 
 ## isolate one failed repair
 
-each attempt saves the submitted `focus.py` if the file is readable, including after a timeout or syntax error. use `agent_status` and `changed` in `report.json` to see whether the process finished and whether it edited the file. `agent-trace.json` records localmodel's tool calls and rejections. `tests.log` contains the private test failures when grading ran.
+each attempt saves the submitted `focus.py` if the file is readable, including after a timeout or syntax error. use `agent_status` and `changed` in `report.json` to see whether the process finished and whether it edited the file. `private_status` records `pass`, `fail`, `timeout`, or `ungraded`. a worker can time out and still leave a patch that can be graded. `agent-trace.json` records localmodel's tool calls and rejections. `tests.log` contains the private test failures when grading ran.
 
 to reproduce a score, pass the saved file and the case name. this prints the file hash and runs the historical tests in bubblewrap. for `context-budget`, it also runs the public example separately. the command requires a full git clone and bubblewrap. it runs offline and exits nonzero for an invalid or failing submission.
 
