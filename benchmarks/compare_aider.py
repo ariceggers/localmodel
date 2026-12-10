@@ -194,6 +194,16 @@ def grade(source, tests, names):
 def local_worker(model, trace_path, timeout, *, checked_issue=None):
     # This process serves a single trial. Its parent enforces the total wall-clock limit.
     app.api = partial(app.api, timeout=timeout)
+    chat = app.chat
+    def traced_chat(model, messages, *args, **kwargs):
+        with trace_path.with_name("inference.jsonl").open("a") as log:
+            log.write(json.dumps({"messages": messages, "plain_text": kwargs.get("plain_text", False)}) + "\n")
+            log.flush()
+            start = time.monotonic()
+            reply = chat(model, messages, *args, **kwargs)
+            log.write(json.dumps({"reply": reply, "seconds": time.monotonic() - start}) + "\n")
+            return reply
+    app.chat = traced_chat
     root = os.open(".", app.DIRECTORY)
     try:
         usage = Counter()

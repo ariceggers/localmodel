@@ -1,45 +1,65 @@
-name: Real model feedback benchmark
+name: Resume repair with observed failure
 on:
   workflow_dispatch:
   push:
-    branches: ['bench/run-reviewed/**']
+    branches: ['bench/run-reviewed/resume-observation']
 permissions:
   contents: read
 jobs:
-  feedback:
+  repair:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        model: [stock, obliterated]
+        mode: [paired, checked]
+    env:
+      MODEL: ${{ matrix.model == 'stock' && 'qwen2.5-coder:7b' || 'hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M' }}
+      MODE: ${{ matrix.mode }}
     steps:
       - uses: actions/checkout@v6
         with:
-          persist-credentials: false
           fetch-depth: 0
-      - name: Prepare the sandbox and Ollama
-        env:
-          XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
-          XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
+          persist-credentials: false
+      - name: Validate the starting file and isolated graders
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap zstd
-          python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
-          curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
-            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Run one matched pair with the real model
+          sudo python3 benchmarks/compare_aider.py --case resume-operations --verify
+          python3 - <<'PY'
+          import os, runpy
+          from pathlib import Path
+          b = runpy.run_path("benchmarks/compare_aider.py")
+          issue = next(i for i in b["ISSUES"] if i.name == "resume-operations")
+          original = b["inputs"](issue)[1]
+          (Path(os.environ["RUNNER_TEMP"])/"focus.py").write_bytes(b["focus"](original, issue.symbols).encode())
+          PY
+          echo "8cc437fcbf3b29e28bc2e3d7169435cff4cf26d7207bc0c248b2b56c1258bf96  $RUNNER_TEMP/focus.py" | sha256sum --check
+      - name: Start the local inference server
         env:
-          TRIAL_SECONDS: ${{ github.event_name == 'push' && '300' || '1800' }}
+          XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
+          XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
+        run: python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
+      - name: Run the repair and grade the saved bytes
         run: |
-          trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
-          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout "$TRIAL_SECONDS" --output "$RUNNER_TEMP/feedback-results"
-      - name: Preserve the report, patches, and logs
+          trap 'if test -d "$RUNNER_TEMP/results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results"; fi' EXIT
+          if [[ "$MODE" == checked ]]; then
+            args=(--checked-repair "$RUNNER_TEMP/focus.py")
+          else
+            args=(--feedback-pairs 1 --replay-draft "$RUNNER_TEMP/focus.py")
+          fi
+          sudo python3 -u benchmarks/compare_aider.py --case resume-operations --tool localmodel "${args[@]}" \
+            --model "$MODEL" --allow-cpu --timeout 300 --output "$RUNNER_TEMP/results"
+      - name: Test a small checked edit through the normal CLI
+        if: ${{ !cancelled() && matrix.mode == 'checked' }}
+        run: |
+          set -o pipefail
+          sudo python3 -u tests/live_checked_repair.py "$MODEL" | tee "$RUNNER_TEMP/simple.log"
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: feedback-pair-${{ matrix.pair }}
-          path: ${{ runner.temp }}/feedback-results/
-          if-no-files-found: warn
-          retention-days: 14
+          name: ${{ matrix.model }}-${{ matrix.mode }}
+          path: |
+            ${{ runner.temp }}/results/
+            ${{ runner.temp }}/simple.log
