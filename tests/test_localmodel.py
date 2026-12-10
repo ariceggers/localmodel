@@ -589,6 +589,52 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(memory.last_trace["outcome"], "unchanged")
         self.assertEqual(source.read_text(), "x = 1\n")
 
+    def test_named_repair_retries_with_a_wider_match_before_saving(self):
+        path = self.work / "worker.py"
+        source = "from contextlib import contextmanager\n\n@contextmanager\ndef session():\n    setup()\n    yield value\n"
+        path.write_text(source)
+        header = "def session():"
+        block = source[source.index(header):]
+        inode = path.stat().st_ino
+        bad = {"action": "edit", "path": path.name, "old": header, "new": block}
+        good = {**bad, "old": block, "new": block.replace("setup()", "setup(value)")}
+        replies = iter([bad, good, {"answer": "Updated setup."}])
+        def reply(model, messages, **kwargs):
+            call = next(replies)
+            if call == good:
+                self.assertIn("already present", messages[-1]["content"])
+                self.assertEqual(path.read_text(), source)
+                self.assertEqual(path.stat().st_ino, inode)
+            return json.dumps(call)
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=reply):
+            app.workspace_request("test", self.root, None, memory, "/repair worker.py update setup")
+        self.assertEqual(path.read_text(), source.replace("setup()", "setup(value)"))
+        edits = [event for event in memory.last_trace["events"] if event.get("action") == "edit"]
+        self.assertIn("already present", edits[0]["error"])
+        self.assertTrue(edits[1]["changed"])
+
+    def test_overlapping_exact_repairs_respect_line_boundaries_and_explicit_repetition(self):
+        path = self.work / "notes.txt"
+        for eol in ("\n", "\r\n", "\r"):
+            with self.subTest(eol=repr(eol)):
+                source = eol.join(["header", "line one", "line two"])
+                path.write_bytes(source.encode())
+                target = app.RepairTarget(path.name)
+                def edit(old, new):
+                    return app.file_tool(self.root, {"action": "edit", "path": path.name, "old": old, "new": new}, {}, target)
+                with self.assertRaisesRegex(ValueError, "already present"):
+                    edit("line two", eol + source)
+                self.assertEqual(path.read_bytes(), source.encode())
+                # An explicit duplication replaces the entire original block.
+                self.assertTrue(edit(source, source + eol + source)["changed"])
+                self.assertEqual(path.read_bytes(), (source + eol + source).encode())
+                path.write_bytes(source.encode())
+                # A partial line match is not the proposed surrounding block.
+                self.assertTrue(edit("header", "header" + eol + "line")["changed"])
+                path.write_bytes(source.encode())
+                self.assertTrue(edit("line two", "line two" + eol + eol)["changed"])
+
     def test_named_repair_rejects_invalid_python_and_stale_line_edits(self):
         source = self.work / "focus.py"
         original = b"items = [{'value': n} for n in range(2)]\n"

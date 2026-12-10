@@ -112,7 +112,7 @@ localmodel serializes its own replacements and checks the destination immediatel
 
 an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns an excerpt, a read offset, and nearby numbered lines when available. the model can replace a shown line while the file still matches that preview. after two misses, another exact edit or full write requires a reread. five misses at the same location in unchanged contents stop the request, even across rereads.
 
-if an ordinary edit misses the same location a third time after a reread, localmodel asks the model for one line replacement. that prompt includes the current request, the attempted edit, the numbered lines, and workspace guidance. the reply can select a shown line and supply its new text. the file tool checks the snapshot again before writing. `/trace` records the retry and the result of any edit.
+after a third miss and a reread during an ordinary edit, localmodel asks for one replacement against the displayed lines. `/trace` records the retry and its result.
 
 to verify a repair with a project test, quote the command and any path containing spaces.
 
@@ -122,11 +122,11 @@ to verify a repair with a project test, quote the command and any path containin
 
 the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals. `verified` means the supplied check failed on the original file and passed on the saved edit. `check already passed` means it passed on both versions. use a check that exercises the requested behavior.
 
-for python files, the model can work on named functions separately. the editor checks each proposed function and supplies the outer indentation for method edits. after saving a patch, a retry keeps accepted edits in other functions when the failing check identifies the affected code. rejected proposals remain eligible for retry. if the check gives no location, the harness can revisit every selected function. if the file changes in another terminal before verification, the harness reports the conflict in `/trace` and leaves the repair unverified. inspect `/trace` for check results and rejected edits. a failing repair leaves the last saved edit available for inspection with `/diff`.
+for python files, a checked repair can retry individual functions. an external edit during verification leaves the repair unverified. use `/trace` for check results and rejected edits, and `/diff` to inspect the last saved change.
 
-for a `/repair` target up to 8 kibibytes, localmodel includes a numbered copy when it fits the available prompt budget. the repair-specific system instruction lets the model finish by submitting several line replacements together. localmodel verifies the source still matches, checks every range, and saves the changes in one write. larger files use the paged file tools.
+for a `/repair` target up to 8 kibibytes, the model can submit several numbered ranges in one write when the source fits in context. localmodel checks each range against the displayed file. larger files use paged reads.
 
-with `/repair`, a mismatch on the named file also shows nearby numbered lines. the model can replace one of those lines, including with a multiline change, while the file still matches the preview. five mismatches at the same location in the same file contents stop the repair, even across rereads. for a `.py` target, localmodel checks python syntax before saving. identical replacements leave the file untouched. three identical unchanged attempts stop the request. after three identical python syntax failures on an exact edit, the model gets one scoped retry against the current source when it fits. the result is recorded in `/trace`.
+on the named target, an exact edit that would copy surrounding lines already present asks for a wider match. a deliberate repeat can include the whole original block in `old`. localmodel checks python syntax before saving a `.py` repair.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. the terminal shows which files it opened.
 - `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.
@@ -261,29 +261,7 @@ run `localmodel bench --runs 1` to try the selected model on three disposable pr
 python3 -m unittest discover -s tests -v
 ```
 
-the tests cover file tools, model selection, bash jobs, session recovery, compaction, and grading. ci exercises the compatible http api with scripted replies and runs real bubblewrap isolation. pull requests and releases start a fresh managed ollama installation and check model discovery through both apis. on pull requests, qwen2.5-coder 1.5b also reviews a small python change on cpu. use `localmodel bench` for measurements on actual model weights. set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
-
-to check real model operations through a compatible server, pass a model id that the server already lists. the test creates a temporary project, repairs a file through the terminal client, runs a shell check, and resumes the session. it verifies the saved file's permissions and line endings.
-
-```bash
-python3 tests/live_checked_repair.py qwen2.5-coder:7b --base http://127.0.0.1:11434/v1
-```
-
-to test competing edits, run the following against the same server. it changes a file after the model reads it and checks whether the model preserves both edits.
-
-```bash
-python3 tests/live_stale_write.py qwen2.5-coder:7b
-```
-
-add `--empty-after-save` to inject one empty server reply after the edit and test the model’s recovery.
-
-run the two-file interruption test with the same server and the shell sandbox.
-
-```bash
-python3 tests/live_resume_repair.py qwen2.5-coder:7b
-```
-
-the test interrupts inference after the first edit, reopens the session in a fresh launcher, and asks the model to continue. it checks that the first file was preserved and the model ran the project tests. it then grades both modules again in a clean sandbox.
+set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` to require the live bubblewrap check. ci also exercises managed setup, compatible servers, and a review with a local model. for live repair and resume commands, see the [benchmark guide](./benchmarks/README.md#live-workspace-tests).
 
 ## cut a release
 

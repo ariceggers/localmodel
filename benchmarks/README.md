@@ -77,7 +77,16 @@ to measure the checked repair on fresh drafts, use the same paired command with 
 python3 benchmarks/compare_aider.py --check-feedback --feedback-pairs 3 --model qwen2.5-coder:7b
 ```
 
-## interrupt and resume a dirty project
+## live workspace tests
+
+use a model already loaded on a compatible server. the first command checks a repair, file permissions, line endings, and session resume. the second changes a file after the model reads it and checks both edits. add `--empty-after-save` to the second command to exercise recovery from an empty reply.
+
+```bash
+python3 tests/live_checked_repair.py qwen2.5-coder:7b --base http://127.0.0.1:11434/v1
+python3 tests/live_stale_write.py qwen2.5-coder:7b
+```
+
+### interrupt and resume a dirty project
 
 run these from the checkout with git, bubblewrap, and a model already loaded on a compatible server. the default endpoint is ollama on port 11434. each case creates a temporary git repository. the protocol and settings cases interrupt inference after the first edit. the rename case stops the process after the move reaches the journal. each case changes the second file while the launcher is closed, resumes in a new process, checks the index and user edits, and independently grades the saved files.
 
