@@ -1,4 +1,4 @@
-name: Checked resume repair on three model variants
+name: Recheck the incomplete edit loop with the same abliterated model
 on:
   workflow_dispatch:
   push:
@@ -9,18 +9,8 @@ jobs:
   repair:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: stock
-            model: qwen2.5-coder:7b
-          - label: obliterated
-            model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
-          - label: gemma
-            model: gemma3:4b
     env:
-      MODEL: ${{ matrix.model }}
+      MODEL: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     steps:
       - uses: actions/checkout@v6
         with:
@@ -49,17 +39,10 @@ jobs:
       - name: Run the repair and grade the saved bytes
         run: |
           trap 'if test -d "$RUNNER_TEMP/results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results"; fi' EXIT
-          sudo python3 -u benchmarks/compare_aider.py --case resume-operations --tool localmodel --checked-repair "$RUNNER_TEMP/focus.py" \
+          sudo python3 -u benchmarks/compare_aider.py --case resume-operations --tool localmodel --feedback-pairs 1 --replay-draft "$RUNNER_TEMP/focus.py" \
             --model "$MODEL" --allow-cpu --timeout 300 --output "$RUNNER_TEMP/results"
-      - name: Test a small checked edit through the normal CLI
-        if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
-        run: |
-          set -o pipefail
-          sudo python3 -u tests/live_checked_repair.py "$MODEL" | tee "$RUNNER_TEMP/simple.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ matrix.label }}-checked
-          path: |
-            ${{ runner.temp }}/results/
-            ${{ runner.temp }}/simple.log
+          name: obliterated-paired
+          path: ${{ runner.temp }}/results/
