@@ -1047,6 +1047,9 @@ def file_tool(root, call, failed_edits, repair=None, *, reads=None):
         preview.misses_since_read += 1
         preview.read_offset = exc.offset
         required = preview.misses_since_read >= 2
+        if repair is None and preview.misses >= 2 and not required and exc.recovery.get("lines"):
+            return {"error": "That text still does not match after rereading. Choose the affected line below "
+                    "and send its full updated text with the edit tool.", **exc.recovery}
         hint = " Read this file before editing it again." if required else ""
         return {"error": str(exc) + hint, "read_required": required,
                 "suggested_read": {"action": "read", "path": path, "offset": exc.offset},
