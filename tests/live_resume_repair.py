@@ -148,7 +148,8 @@ def main():
         assert all(stat.S_ISREG(p.lstat().st_mode) for p in (saved_path, second, checker, notes))
         current = saved_path.stat()
         assert (saved.st_ino, saved.st_mtime_ns) == (current.st_ino, current.st_mtime_ns), "first edit was replayed"
-        assert dirty in saved_path.read_text() and offline in second.read_text(), "user edits were lost"
+        for target, marker in ((saved_path, dirty), (second, offline)):
+            assert marker in target.read_text(), f"User edit lost from {target.name}: {target.read_bytes()[:500]!r}"
         sandbox = runpy.run_path(str(LAUNCHER))["sandbox_prefix"]()
         staged = subprocess.check_output([*sandbox, "git", "ls-files", "--stage"], cwd=project, timeout=30)
         assert notes.read_text() == "user's staged change\n" and staged == index
