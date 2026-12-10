@@ -14,6 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - client: stock
+            model: qwen2.5-coder:7b
           - client: obliterated
             model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     env:
@@ -26,21 +28,20 @@ jobs:
       - name: Download the previously failed Qwen attempt
         uses: actions/download-artifact@v4
         with:
-          name: feedback-pair-2
+          name: resume-qwen
           path: ${{ runner.temp }}/saved
           github-token: ${{ github.token }}
-          run-id: 48558479415
-      - name: Reproduce the archived runtime failure without a model
+          run-id: 48572577698
+      - name: Regrade the duplicated function from the original run
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap zstd
-          saved="$RUNNER_TEMP/saved/context-budget-localmodel-02-feedback/focus.py"
-          printf '%s  %s\n' 2e56b27e00ad7790cea224e48df69ed7cfb62a4886f74a8472afaaf51b78fb04 "$saved" | sha256sum --check
+          saved="$RUNNER_TEMP/saved/results/resume-operations-localmodel/focus.py"
+          printf '%s  %s\n' e97d07c2551190fa6023cd089e94b586d3f3b35c5ade48608e6ed057c152194f "$saved" | sha256sum --check
           score=0
-          sudo python3 benchmarks/compare_aider.py --case context-budget --regrade "$saved" > "$RUNNER_TEMP/replay.log" || score=$?
+          sudo python3 benchmarks/compare_aider.py --case resume-operations --regrade "$saved" > "$RUNNER_TEMP/replay.log" || score=$?
           test "$score" -eq 1
-          grep -F 'Public example: FAIL' "$RUNNER_TEMP/replay.log"
-          grep -Fm 1 'UnboundLocalError:' "$RUNNER_TEMP/replay.log"
+          grep -Fm 1 "generator didn't stop" "$RUNNER_TEMP/replay.log"
           grep -F 'Private tests: FAIL' "$RUNNER_TEMP/replay.log"
       - name: Score a fresh resume repair
         env:
