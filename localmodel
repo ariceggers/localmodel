@@ -1790,10 +1790,12 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                         print(f"  [read] {repair_file!r} (repair verification)", flush=True)
                         if trace is not None:
                             trace.append({**tool_event(read, page), "reason": "repair target unchanged"})
-                        memory.add("user", "The target still matches its starting contents. Current file data:\n"
+                        memory.add("user", "No edit has been saved. Current file data:\n"
                                    + json.dumps({"path": repair_file, **page}, ensure_ascii=False)
-                                   + "\nUse the file tools to apply the requested repair. Read the next page if needed. "
-                                     "If no edit is appropriate, explain why.")
+                                   + "\nRequested behavior:\n" + excerpt(prompt, 1600)
+                                   + "\nCompare the current implementation with that behavior. If a case fails, "
+                                     "use a file tool to fix it now. Read the next page if needed. If the code "
+                                     "already implements the request, name the existing code that handles it.")
                         continue
                     if trace is not None:
                         trace.append({"event": "repair unchanged", "path": repair_file})
