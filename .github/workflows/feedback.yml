@@ -1,4 +1,4 @@
-name: Resume an interrupted two-file repair
+name: Confirm model Bash commands and resume workspace edits
 on:
   workflow_dispatch:
   push:
@@ -28,9 +28,52 @@ jobs:
           XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap zstd
+          sudo apt-get install -y bubblewrap zstd python3-pexpect
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
             -d "$(python3 -c 'import json,os;print(json.dumps(dict(model=os.environ["BENCH_MODEL"],stream=False)))')" | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
       - name: Interrupt, reopen the session and grade the completed project
         run: sudo /usr/bin/python3 -Bu tests/live_resume_repair.py "$BENCH_MODEL"
+      - name: Approve once and decline the next Bash command in a terminal
+        run: |
+          sudo /usr/bin/python3 -Bu - "$GITHUB_WORKSPACE/localmodel" "$BENCH_MODEL" <<'PY'
+          import json, os, sys, tempfile
+          from pathlib import Path
+          import pexpect
+
+          launcher, model = sys.argv[1:]
+          with tempfile.TemporaryDirectory() as folder:
+              root = Path(folder)
+              project = root / "project"
+              project.mkdir()
+              env = dict(os.environ, XDG_STATE_HOME=str(root / "state"), XDG_CONFIG_HOME=str(root / "config"))
+              child = pexpect.spawn(launcher, cwd=str(project), env=env, encoding="utf-8", timeout=240, echo=False)
+              child.logfile_read = sys.stdout
+              try:
+                  child.expect_exact("you> ")
+                  for instruction in ("/backend http://127.0.0.1:11434/v1", "/model " + model, "/shell ask"):
+                      child.sendline(instruction)
+                      child.expect_exact("you> ")
+                  command = "printf x >> receipt"
+                  receipt = project / "receipt"
+                  for decision in ("yes", "n"):
+                      child.sendline("Use the Bash tool to execute this exact command once now: " + command)
+                      child.expect_exact(ascii(command))
+                      child.expect_exact("Run once? [y/N] ")
+                      assert (receipt.read_text() if receipt.exists() else "") == ("" if decision == "yes" else "x")
+                      child.sendline(decision)
+                      child.expect_exact("you> ")
+                      assert receipt.read_text() == "x"
+                  child.sendline("/exit")
+                  child.expect(pexpect.EOF)
+              finally:
+                  child.close()
+              assert child.exitstatus == 0, child.signalstatus
+              journal, = (root / "state").rglob("*.jsonl")
+              records = [json.loads(line) for line in journal.read_text().splitlines()]
+              traces = [r for r in records if r["kind"] == "trace" and "partial" not in r]
+              assert [r["outcome"] for r in traces] == ["answered", "shell command not approved"], traces
+              decisions = [e["decision"] for r in traces for e in r["events"] if e.get("event") == "shell approval"]
+              assert decisions == ["approved", "denied"], decisions
+              print("PASS: two terminal approvals, one Bash job, one saved byte")
+          PY
