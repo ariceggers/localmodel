@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep named repairs from duplicating existing lines when an exact edit matches only part of the proposed block.
+
 - Offer checked line replacements in ordinary edits. After repeated mismatches and a reread, request one replacement against the displayed lines. Bound repeated misses and show both paths when a move source is missing.
 
 - Restore the result of a completed move, directory creation, or deletion when a process stops before the model receives it.
