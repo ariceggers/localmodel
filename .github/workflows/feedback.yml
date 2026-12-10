@@ -1,18 +1,20 @@
-name: Real model feedback benchmark
+name: Resume dirty workspaces with a real model
 on:
   workflow_dispatch:
   push:
-    branches: ['bench/run-reviewed/**']
+    branches: ['bench/run-reviewed/dirty-resume-matrix']
 permissions:
   contents: read
 jobs:
   feedback:
+    env:
+      MODEL: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        task: [protocol, settings, rename]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -27,19 +29,7 @@ jobs:
           sudo apt-get install -y bubblewrap zstd
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
-            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Run one matched pair with the real model
-        env:
-          TRIAL_SECONDS: ${{ github.event_name == 'push' && '300' || '1800' }}
+            -d '{"model":"hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
+      - name: Interrupt the operation and resume the same project
         run: |
-          trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
-          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout "$TRIAL_SECONDS" --output "$RUNNER_TEMP/feedback-results"
-      - name: Preserve the report, patches, and logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: feedback-pair-${{ matrix.pair }}
-          path: ${{ runner.temp }}/feedback-results/
-          if-no-files-found: warn
-          retention-days: 14
+          sudo /usr/bin/python3 -Bu tests/live_resume_repair.py "$MODEL" --case "${{ matrix.task }}"
