@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore the result of a completed move, directory creation, or deletion when a process stops before the model receives it.
+
 - Preserve occupied move destinations, including when two moves race for the same name.
 - Distinguish a failing check repaired by an edit from a check that already passed. Mark request completion as unconfirmed when an empty model reply after a save ends in a status report.
 
