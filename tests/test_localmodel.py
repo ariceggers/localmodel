@@ -325,6 +325,39 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(calls, ["quota", "enabled"] + expected)
                 self.assertEqual(path.read_text(), base.replace("return 0", "return 4").replace("False", "True"))
 
+    def test_public_check_can_identify_the_target_when_the_request_names_no_function(self):
+        import subprocess
+        import sys
+
+        path = self.work / "cache.py"
+        untouched = "def unrelated():\n    return 'keep'\n"
+        path.write_text("def quota():\n    return 0\n\n" + untouched)
+        checker = self.work / "check size.py"
+        checker.write_text("from cache import quota\nassert quota() == 2")
+        memory = app.Conversation()
+        def check(call, wait):
+            run = subprocess.run([sys.executable, "-B", checker.name], cwd=self.work, capture_output=True, text=True)
+            return {"state": "done", "exit_code": run.returncode, "output": "ok" if not run.returncode else "wrong size"}
+        with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", return_value="def quota():\n    return 2") as chat:
+            shell.return_value.action.side_effect = check
+            app.workspace_request("model", self.root, None, memory,
+                                  '/repair --check \'python3 -B "check size.py"\' cache.py fix the cache size')
+        self.assertEqual(memory.last_trace["outcome"], "verified")
+        self.assertEqual([e["symbol"] for e in memory.last_trace["events"] if e.get("event") == "repair region"], ["quota"])
+        self.assertNotIn(untouched, chat.call_args.args[1][-1]["content"])
+        self.assertTrue(path.read_text().endswith(untouched))
+
+    def test_check_source_only_reads_a_small_literal_workspace_script(self):
+        checker = self.work / "check.py"
+        checker.write_text("assert quota() == 2")
+        (self.work / "alias.py").symlink_to(checker)
+        for cmd in ("python3 -m unittest", "python3 check.py && python3 other.py", "python3 *.py",
+                    "python3 ../check.py", "python3 /somewhere/check.py", "python3 alias.py", "python3 'bad"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(app.python_check_source(self.root, cmd), "")
+        checker.write_bytes(b"x" * 3073)
+        self.assertEqual(app.python_check_source(self.root, "python3 -IB check.py"), "")
+
     def test_checked_repair_stops_when_the_check_replaces_the_saved_candidate(self):
         path = self.work / "answer.py"
         path.write_text("def answer():\n    return 1\n")
@@ -534,7 +567,6 @@ class ReviewTests(unittest.TestCase):
 
     def test_full_target_read_keeps_numbered_edits_available_against_the_bytes_read(self):
         source = self.work / "value.py"
-        source.write_bytes(b"def fetch():\r\n    return 1\r\n")
         read = {"action": "read", "path": "./value.py", "offset": None}
         submit = {"action": "submit", "edits": [{"start": 2, "end": 2, "text": "    return 7"}]}
         for concurrent in (False, True):
@@ -557,6 +589,23 @@ class ReviewTests(unittest.TestCase):
                     app.workspace_request("demo", self.root, None, memory, "/repair value.py update the return value")
                 self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed" if concurrent else "answered")
                 self.assertEqual(source.read_bytes(), b"def fetch():\r\n    return %d\r\n" % (5 if concurrent else 7))
+
+    def test_a_partial_or_other_file_read_keeps_its_actual_page(self):
+        target = self.work / "large.txt"
+        target.write_text("a" * app.PAGE + "tail\n")
+        (self.work / "other.txt").write_text("other contents\n")
+        actions = [{"action": "read", "path": target.name},
+                   {"action": "read", "path": target.name, "offset": app.PAGE},
+                   {"action": "read", "path": "other.txt"},
+                   {"action": "edit", "path": target.name, "old": "tail", "new": "end"},
+                   {"answer": "done"}]
+        with patch.object(app, "chat", side_effect=map(json.dumps, actions)) as chat:
+            app.workspace_request("demo", self.root, None, app.Conversation(), "/repair large.txt update the last line")
+        for call, expected in zip(chat.call_args_list[1:4],
+                                  [("a" * app.PAGE, app.PAGE), ("tail\n", None), ("other contents\n", None)]):
+            reply = call.args[1][-1]["content"].removeprefix("Tool result: ")
+            self.assertEqual(json.loads(reply), {"text": expected[0], "next_offset": expected[1]})
+        self.assertTrue(target.read_text().endswith("end\n"))
 
     def test_repair_submission_is_atomic_and_rejects_stale_or_unseen_source(self):
         source = self.work / "focus.py"

@@ -1134,7 +1134,7 @@ def sandbox_prefix():
     if not bwrap:
         bundled = Path.home() / ".codex/packages/standalone/current/codex-resources/bwrap"
         if not os.access(bundled, os.X_OK):
-            raise LauncherError("--shell needs bubblewrap. On Ubuntu: sudo apt install bubblewrap")
+            raise LauncherError("--shell needs bubblewrap. Install the bubblewrap package with your distribution's package manager.")
         bwrap = str(bundled)
     args = [bwrap, "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
             "--die-with-parent", "--new-session", "--ro-bind", "/usr", "/usr"]
@@ -2050,7 +2050,7 @@ def checked_symbols(path, regions, diagnostic, check_source=""):
     return matches
 
 
-def repair_regions(path, source, request, diagnostic, previous=()):
+def repair_regions(path, source, request, diagnostic, previous=(), *, check_source=""):
     """Use named Python definitions when the request or a traceback identifies them."""
     lines = list(io.StringIO(source, newline=""))
     if path.endswith(".py"):
@@ -2069,6 +2069,9 @@ def repair_regions(path, source, request, diagnostic, previous=()):
         implicated = checked_symbols(path, regions, diagnostic)
         selected = [(name, start, end) for name, start, end in regions if name in previous or name in implicated
                     or re.search(r"(?<!\w)" + re.escape(name) + r"s?(?!\w)", request, re.I)]
+        if not selected and check_source:
+            called = checked_symbols(path, regions, "", check_source)
+            selected = [region for region in regions if region[0] in called]
         if selected and len(selected) <= 4:
             return sorted(selected, key=lambda row: row[1])
     return [(None, 1, len(lines))]
@@ -2214,6 +2217,21 @@ def recover_syntax_edit(model, root, repair, old, request, error, usage, trace):
         return False
 
 
+def python_check_source(root, command):
+    """Read a small workspace check only when the command names a single Python script."""
+    try:
+        args = shlex.split(command)
+        if (len(args) < 2 or args[0] not in ("python", "python3", "/usr/bin/python3")
+                or any(not re.fullmatch(r"-[BIu]+", flag) for flag in args[1:-1])
+                or not re.fullmatch(r"[\w./ -]+\.py", args[-1]) or args[-1].startswith("-")):
+            return ""
+        with parent_fd(root, args[-1]) as (fd, name), open_text(fd, name) as file:
+            raw = file.buffer.read(3073)
+        return raw.decode("utf-8") if len(raw) <= 3072 and b"\0" not in raw else ""
+    except (OSError, ValueError):
+        return ""
+
+
 def checked_repair(model, root, memory, path, request, check, trace, usage, *, check_source="", user_request=None):
     """Run the supplied check on disk before editing and after each saved candidate."""
     memory.add("user", user_request or f"Repair {path!r}. {request}")
@@ -2263,7 +2281,8 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                     trace.append({"event": "repair conflict", "path": path, "reason": "target changed before proposal"})
                     checked_digest = None
                     break
-                regions = repair_regions(path, source, request, diagnostic, accepted | rejected.keys())
+                regions = repair_regions(path, source, request, diagnostic, accepted | rejected.keys(),
+                                         check_source=check_source)
                 implicated = checked_symbols(path, regions, diagnostic, check_source)
                 retained = accepted - implicated - rejected.keys() if implicated else set()
                 if passed and rejected:
@@ -2430,7 +2449,7 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
                             return False, "Check timed out after 60 seconds.\n" + result["output"]
                         return result["exit_code"] == 0, f"Exit {result['exit_code']}\n" + result["output"]
                     outcome = checked_repair(model, root, memory, repair_file, instruction, check, events, usage,
-                                             user_request=prompt)
+                                             check_source=python_check_source(root, command), user_request=prompt)
                 return
             instruction = stream.read().strip()
             if not repair_file or not instruction:
