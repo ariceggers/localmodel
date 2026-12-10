@@ -126,6 +126,8 @@ for python files, a checked repair can retry individual functions. an external e
 
 for a `/repair` target up to 8 kibibytes, the model can submit several numbered ranges in one write when the source fits in context. localmodel checks each range against the displayed file. larger files use paged reads.
 
+before reporting a saved repair, localmodel compares the target on disk with the contents its file tools wrote. if another writer replaced the file, `/trace` reports `completion unconfirmed`. if the file returned to its starting contents, it reports `unchanged`.
+
 on the named target, an exact edit that would copy surrounding lines already present asks for a wider match. a deliberate repeat can include the whole original block in `old`. localmodel checks python syntax before saving a `.py` repair.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. the terminal shows which files it opened.

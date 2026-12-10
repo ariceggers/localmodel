@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Confirm the saved contents before reporting a named repair as complete. Record concurrent replacements in the request trace.
 - Keep named repairs from duplicating existing lines when an exact edit matches only part of the proposed block.
 
 - Offer checked line replacements in ordinary edits. After repeated mismatches and a reread, request one replacement against the displayed lines. Bound repeated misses and show both paths when a move source is missing.

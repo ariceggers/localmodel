@@ -752,6 +752,14 @@ class RepeatedSyntaxError(LauncherError):
     """The same proposed file failed the Python compiler three times."""
 
 
+class RepairConflict(LauncherError):
+    """The named target no longer matches the last confirmed file contents."""
+
+    def __init__(self, message, outcome="completion unconfirmed"):
+        super().__init__(message)
+        self.outcome = outcome
+
+
 def normalize_newlines(text):
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -815,6 +823,18 @@ class RepairTarget(EditPreview):
         self.submit_source = None
         self.expected_digest = expected_digest
         self.rejections = Counter()
+
+    def confirm_change(self, root, original):
+        try:
+            current = repair_digest(root, self.path)
+        except LauncherError as exc:
+            raise RepairConflict(str(exc)) from exc
+        if current != self.expected_digest:
+            if current == original:
+                raise RepairConflict(f"{self.path!r} matches its starting contents. The earlier edit is no longer on disk.",
+                                     outcome="unchanged")
+            raise RepairConflict(f"Cannot confirm repair of {self.path!r}. The current file differs from the recorded contents.")
+        return current != original
 
     def note_rejection(self, candidate, reason):
         key = (reason, hashlib.sha256(candidate.encode()).digest())
@@ -1025,8 +1045,7 @@ def perform(root, call, *, repair=None, reads=None, preview=None):
             if action == "write" and reads is not None:
                 record_read(reads, key, 0, candidate, None)
             if repair is not None:
-                if repair.expected_digest is not None:
-                    repair.expected_digest = hashlib.sha256(candidate.encode()).digest()
+                repair.expected_digest = hashlib.sha256(candidate.encode()).digest()
                 return {"ok": True, "changed": True}
         elif action == "mkdir":
             os.mkdir(name, dir_fd=fd)
@@ -1786,12 +1805,12 @@ def repair_digest(root, path):
 
 
 def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None, usage=None, mcp=None, repair_file=None, checked_target=None):
-    repair = checked_target
     if checked_target is not None:
         repair_file = checked_target.path
-    elif repair_file is not None:
-        repair = RepairTarget(repair_file)
     original = repair_digest(root, repair_file) if repair_file is not None else None
+    repair = checked_target
+    if repair is None and repair_file is not None:
+        repair = RepairTarget(repair_file, expected_digest=original)
     can_retry_unchanged = True
     memory.add("user", prompt)
     system = system_message(shell, memory.resumed, root, mcp, read_only)
@@ -1881,7 +1900,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 call.setdefault("path", repair.path)
             if isinstance(call.get("answer"), str) and "action" not in call:
                 answer = call["answer"]
-                if repair_file is not None and repair_digest(root, repair_file) == original:
+                if repair is not None and not repair.confirm_change(root, original):
                     if can_retry_unchanged:
                         can_retry_unchanged = False
                         read = {"action": "read", "path": repair_file}
@@ -1938,14 +1957,14 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             if call.get("action") != "edit" or not isinstance(call.get("old"), str):
                 raise
             recovered = recover_syntax_edit(model, root, repair, call["old"], prompt, exc, usage, trace)
-            if not recovered or repair_digest(root, repair.path) == original:
+            if not recovered or not repair.confirm_change(root, original):
                 raise
             answer = f"Saved a syntax-checked repair to {repair.path!r}."
             memory.add("assistant", json.dumps({"answer": answer}))
             print(terminal_text(answer))
             return answer
-        except ShellCommandNotApproved:
-            raise  # The approval decision is already in the trace.
+        except (ShellCommandNotApproved, RepairConflict):
+            raise
         except LauncherError as exc:
             if trace is not None:
                 trace.append(tool_event(call, {"error": str(exc)}))
@@ -1964,8 +1983,8 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             if preview.misses == 3 and preview.misses_since_read == 1:
                 line_retry = (call, result["lines"])
         if call.get("action") == "submit" and result.get("changed"):
-            if repair_digest(root, repair.path) == original:
-                memory.add("user", "The submission restored the target's starting contents. "
+            if not repair.confirm_change(root, original):
+                memory.add("user", "The target matches its starting contents after submission. "
                            "Continue the repair or explain why no change is appropriate.")
                 continue
             count = len(call["edits"])
@@ -2417,6 +2436,12 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
         answer = run_turn(model, root, shell, memory, prompt, read_only=request == "/overview" or changes is not None,
                           trace=events, usage=usage, mcp=mcp, repair_file=repair_file)
         outcome = turn_outcome(answer, events)
+    except RepairConflict as exc:
+        outcome = exc.outcome
+        events.append({"event": "repair conflict", "path": repair_file, "reason": str(exc)})
+        memory.add("user", "File verification: " + str(exc))
+        memory.add("assistant", json.dumps({"answer": str(exc)}))
+        print(terminal_text(str(exc)))
     except ShellCommandNotApproved as exc:
         outcome = "shell command not approved"
         memory.add("user", str(exc))

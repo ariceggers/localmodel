@@ -589,6 +589,48 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(memory.last_trace["outcome"], "unchanged")
         self.assertEqual(source.read_text(), "x = 1\n")
 
+    def test_named_repair_cannot_claim_another_writers_contents(self):
+        source = self.work / "score.py"
+        for first_action in ("answer", "edit", "submit"):
+            with self.subTest(first_action=first_action):
+                source.write_text("score = 0\n")
+                memory = app.Conversation()
+                calls = 0
+                def chat(model, messages, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if first_action == "edit" and calls == 1:
+                        return json.dumps({"action": "edit", "path": source.name, "old": "0", "new": "1"})
+                    source.write_text("score = 10\n")
+                    if first_action == "submit" and calls == 1:
+                        return json.dumps({"action": "submit", "edits": [{"start": 1, "end": 1, "text": "score = 1"}]})
+                    return '{"answer":"Fixed."}'
+                with patch.object(app, "chat", side_effect=chat), contextlib.redirect_stdout(io.StringIO()) as out:
+                    app.workspace_request("demo", self.root, None, memory, "/repair score.py set score to one")
+                self.assertEqual(source.read_text(), "score = 10\n")
+                self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+                self.assertIn("score.py", memory.messages[-1]["content"])
+                self.assertNotIn("Fixed.", out.getvalue())
+
+    def test_submit_detects_a_concurrent_replacement_before_reporting_success(self):
+        source = self.work / "score.py"
+        source.write_text("score = 0\n")
+        memory = app.Conversation()
+        write = app.write_text
+        def replace_after_save(*args):
+            write(*args)
+            self.assertEqual(source.read_text(), "score = 1\n")
+            source.write_text("score = 10\n")
+        submit = {"action": "submit", "edits": [{"start": 1, "end": 1, "text": "score = 1"}]}
+        with patch.object(app, "write_text", side_effect=replace_after_save), \
+                patch.object(app, "chat", return_value=json.dumps(submit)) as chat:
+            app.workspace_request("demo", self.root, None, memory, "/repair score.py set score to one")
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(source.read_text(), "score = 10\n")
+        self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+        self.assertTrue(any(e.get("action") == "submit" and e.get("changed") for e in memory.last_trace["events"]))
+        self.assertEqual(memory.last_trace["events"][-1]["event"], "repair conflict")
+
     def test_named_repair_retries_with_a_wider_match_before_saving(self):
         path = self.work / "worker.py"
         source = "from contextlib import contextmanager\n\n@contextmanager\ndef session():\n    setup()\n    yield value\n"
@@ -792,7 +834,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(perform.call_count, 1)
         self.assertEqual(path.read_text(), "limit=1")
         self.assertEqual(memory.last_trace["outcome"], "unchanged")
-        self.assertIn("No change saved", json.loads(memory.messages[-1]["content"])["answer"])
+        answer = json.loads(memory.messages[-1]["content"])["answer"]
+        self.assertIn("matches its starting contents", answer)
+        self.assertNotIn("Saved the edit", answer)
 
 
 class McpTests(unittest.TestCase):
@@ -1766,11 +1810,13 @@ class LaunchTests(unittest.TestCase):
                 return {"choices": [{"message": {"content": content}}]}
             with self.subTest(report=report), patch.object(app, "api", side_effect=server), \
                     patch.object(app, "perform", wraps=app.perform) as perform:
+                existing = set(app.sessions_dir().glob("*.jsonl"))
                 self.launch(prompts=["/backend lmstudio", "/model test", "save the file", "/exit"])
                 self.assertIsNone(next(replies, None))
                 self.assertEqual(perform.call_count, 1)
                 self.assertEqual((self.work / name).read_text(), "kept")
-                with app.session("latest") as memory:
+                created, = set(app.sessions_dir().glob("*.jsonl")) - existing
+                with app.session(created.stem) as memory:
                     self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
                     self.assertIn(name, memory.last_trace["outcome"])
 

@@ -198,6 +198,9 @@ def local_worker(model, trace_path, timeout, *, checked=False):
                 answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), prompt,
                                       trace=trace, usage=usage, repair_file="focus.py")
                 outcome = app.turn_outcome(answer, trace)
+        except app.RepairConflict as exc:
+            trace.append({"event": "repair conflict", "path": "focus.py", "reason": str(exc)})
+            outcome = exc.outcome
         except (app.LauncherError, OSError) as exc:
             outcome = f"failed: {exc}"
         record = json.dumps({"outcome": outcome, "events": trace, "usage": usage})
