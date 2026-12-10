@@ -49,6 +49,7 @@ jobs:
           XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
           XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
         run: |
+          trap 'if test -d "$RUNNER_TEMP/results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results"; fi' EXIT
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           sudo python3 -u benchmarks/compare_aider.py --case resume-operations --tool localmodel \
             --model "$BENCH_MODEL" --allow-cpu --timeout 300 --output "$RUNNER_TEMP/results"
