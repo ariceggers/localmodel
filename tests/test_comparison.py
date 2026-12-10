@@ -33,5 +33,15 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual((folder / "focus.py").read_bytes(), invalid)
             self.assertTrue(entry["changed"])
             self.assertEqual(entry["agent_status"], "timeout")
+            self.assertEqual(entry["private_status"], "ungraded")
             self.assertIn("grading_error", entry)
             self.assertIsNone(submitted)
+
+    def test_private_test_timeout_is_distinct_from_a_failed_assertion(self):
+        with patch.object(bench.app, "ShellSession") as session:
+            session.return_value.action.return_value = {"state": "running", "exit_code": None, "output": "started\n"}
+            status, log = bench.grade("import os\n", "", ("Sample.test_example",))
+            self.assertEqual(status, "timeout")
+            self.assertIn("started", log)
+            self.assertIn("20 seconds", log)
+            session.return_value.close.assert_called_once()
