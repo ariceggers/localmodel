@@ -14,8 +14,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - client: qwen
-            model: qwen2.5-coder:7b
           - client: obliterated
             model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     env:
