@@ -325,6 +325,12 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
             mode = "--checked-worker" if checked else "--local-worker"
             command = [sys.executable, str(SCRIPT), mode, model, str(trace_path.resolve()), str(timeout)]
             if checked:
+                # Keep a per-user Bubblewrap executable discoverable in the worker's clean home.
+                binary = Path(app.sandbox_prefix()[0])
+                if binary.is_relative_to(Path.home()):
+                    worker_binary = home / binary.relative_to(Path.home())
+                    worker_binary.parent.mkdir(parents=True, exist_ok=True)
+                    worker_binary.symlink_to(binary)
                 command.append(issue.name)
         else:
             aid_model = "ollama_chat/" + model

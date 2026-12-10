@@ -124,6 +124,28 @@ class InferenceInterrupted(KeyboardInterrupt):
     """The user stopped waiting for a model HTTP request."""
 
 
+@contextmanager
+def defer_sigint():
+    """Finish a short commit before delivering terminal Ctrl-C on the main thread."""
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGINT) != signal.default_int_handler):
+        yield
+        return
+    pending = False
+
+    def remember(signum, frame):
+        nonlocal pending
+        pending = True
+
+    previous = signal.signal(signal.SIGINT, remember)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if pending:
+            raise KeyboardInterrupt
+
+
 class EmptyReply(LauncherError):
     """A completed generation contained no assistant text."""
 
@@ -1274,18 +1296,24 @@ class ShellSession:
                     raise ValueError("16 jobs are active. Stop an existing job first.")
                 del self.jobs[expired]
             print(f"  [shell] {command!r}", flush=True)
-            process = subprocess.Popen([*self.prefix, "/bin/bash", "--noprofile", "--norc",
-                                        "-o", "pipefail", "-c", command],
-                                       cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       start_new_session=True)
             job_id = self.next_id
-            self.next_id += 1
-            self.jobs[job_id] = ShellJob(process, command)
-        else:
-            job_id = call.get("job")
-            if type(job_id) is not int or job_id not in self.jobs:
-                raise ValueError("Unknown job ID. Use an ID from this session.")
+            try:
+                with defer_sigint():
+                    process = subprocess.Popen([*self.prefix, "/bin/bash", "--noprofile", "--norc",
+                                                "-o", "pipefail", "-c", command],
+                                               cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                    self.jobs[job_id] = ShellJob(process, command)
+                    self.next_id += 1
+                return self.jobs[job_id].result(job_id, wait)
+            except KeyboardInterrupt:
+                if job_id in self.jobs:
+                    self.jobs[job_id].stop()
+                    print(f"\nStop requested for shell job {job_id}.", flush=True)
+                raise
+        job_id = call.get("job")
+        if type(job_id) is not int or job_id not in self.jobs:
+            raise ValueError("Unknown job ID. Use an ID from this session.")
         job = self.jobs[job_id]
         if action == "stop":
             job.stop()
@@ -1495,11 +1523,15 @@ class Conversation:
         self.last_trace = None
 
     def record(self, event):
-        if self.journal is not None:
-            self.journal.write((json.dumps(event, ensure_ascii=True) + "\n").encode())
+        if self.journal is None:
+            self.apply(event)
+            return
+        data = (json.dumps(event, ensure_ascii=True) + "\n").encode()
+        with defer_sigint():
+            self.journal.write(data)
             self.journal.flush()
             os.fsync(self.journal.fileno())
-        self.apply(event)
+            self.apply(event)
 
     def apply(self, event):
         kind = event["kind"]
@@ -1994,6 +2026,12 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
             return answer
         except (ShellCommandNotApproved, RepairConflict):
             raise
+        except InferenceInterrupted:
+            raise
+        except KeyboardInterrupt:
+            if trace is not None:
+                trace.append(tool_event(call, {"error": "Tool interrupted. Completion unconfirmed."}))
+            raise
         except LauncherError as exc:
             if trace is not None:
                 trace.append(tool_event(call, {"error": str(exc)}))
@@ -2416,17 +2454,18 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
                 action = "stop" if verb == "/stop" else "poll"
                 query = {"action": action, "job": int(argument)}
                 result = shell.action(query, wait=0.25)
-                if verb == "/logs":
-                    try:
-                        while result["state"] == "running":
-                            if result["output"]:
-                                show_job(result)
-                            result = shell.action(query, wait=0.25)
-                    except KeyboardInterrupt:
-                        memory.add("assistant", "Stopped following the shell log.")
-                        print(f"Stopped following job {query['job']}. Use /stop {query['job']} to terminate it.")
-                        return
+                while verb == "/logs" and result["state"] == "running":
+                    if result["output"]:
+                        show_job(result)
+                    result = shell.action(query, wait=0.25)
             show_job(result)
+        except KeyboardInterrupt:
+            if verb == "/logs":
+                memory.add("assistant", "Stopped following the shell log.")
+                print("Stopped following the shell log. Use /jobs to inspect running commands.")
+                return
+            memory.add("assistant", f"{verb} interrupted. Inspect /jobs and /diff before retrying.")
+            raise
         except (OSError, ValueError) as exc:
             memory.add("assistant", f"Shell error: {exc}")
             print(f"  Shell error: {exc}")
@@ -2501,6 +2540,9 @@ def workspace_request(model, root, shell, memory, prompt, *, changes=None, mcp=N
     except InferenceInterrupted:
         memory.add("user", "The user interrupted this request while waiting for the model.")
         print("\nStopped waiting for the model. Use /trace to inspect completed steps.")
+    except KeyboardInterrupt:
+        memory.add("user", "The user interrupted this request. Inspect the current workspace before retrying any operation.")
+        raise
     except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
         outcome = f"failed: {exc}"
         last_write = next((event for event in reversed(events)
@@ -3051,9 +3093,10 @@ class InteractiveChat:
 
     def start_journal(self):
         if self.memory.journal is None:
-            self.memory = self.journal.enter_context(session())
-            self.memory.record({"kind": "start", "version": 1, "model": self.name, "backend": self.base,
-                                "workspace": os.getcwd()})
+            with defer_sigint():
+                self.memory = self.journal.enter_context(session())
+                self.memory.record({"kind": "start", "version": 1, "model": self.name, "backend": self.base,
+                                    "workspace": os.getcwd()})
 
     def resume(self, selection):
         # Acquire and validate the new journal before releasing the current one.
@@ -3166,6 +3209,10 @@ class InteractiveChat:
                     self.command(prompt)
             except InferenceInterrupted:
                 print("\nStopped waiting for the model.")
+            except KeyboardInterrupt:
+                if not sys.stdin.isatty():
+                    raise
+                print("\nInterrupted. Use /trace or /diff to inspect the workspace. Use /exit to quit.")
             except EOFError:
                 print()
                 return

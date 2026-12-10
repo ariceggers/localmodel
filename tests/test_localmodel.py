@@ -1547,6 +1547,47 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("interrupted", str(calls[-1]["messages"]))
         self.assertEqual(calls[-1]["messages"][-1]["content"], "leave the marker alone")
 
+    def test_ctrl_c_at_prompt_and_during_tool_keeps_session_without_replaying(self):
+        self.replies = iter([{"action": "mkdir", "path": "out"}, {"answer": "ready"}])
+        perform = app.perform
+        def stop_after_mkdir(root, call, **kwargs):
+            result = perform(root, call, **kwargs)
+            if call["action"] == "mkdir":
+                app.signal.raise_signal(app.signal.SIGINT)
+            return result
+
+        with patch.object(app.sys.stdin, "isatty", return_value=True), \
+                patch.object(app, "perform", side_effect=stop_after_mkdir) as dispatch:
+            self.launch("-m", self.model, prompts=[KeyboardInterrupt(), "create out", "/trace", "/exit"])
+            with app.session("latest") as memory:
+                self.assertEqual(memory.last_trace["outcome"], "interrupted")
+                step, = memory.last_trace["events"]
+                self.assertEqual((step["action"], step["path"]), ("mkdir", "out"))
+                self.assertIn("unconfirmed", step["error"])
+                self.assertIn("interrupted", memory.messages[-1]["content"])
+            self.launch("--resume", prompts=["wait for my next instruction", "/exit"])
+        self.assertEqual(dispatch.call_count, 1)
+        self.assertTrue((self.work / "out").is_dir())
+
+    def test_sigint_at_compaction_commit_keeps_live_and_resumed_history_in_sync(self):
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            for message in ("first", "second", "keep"):
+                memory.add("user", message)
+            fsync = os.fsync
+            def interrupt_after_flush(fd):
+                fsync(fd)
+                app.signal.raise_signal(app.signal.SIGINT)
+            with patch.object(os, "fsync", side_effect=interrupt_after_flush), \
+                    patch.object(app, "chat", return_value='{"answer":"summary"}') as inference, \
+                    self.assertRaises(KeyboardInterrupt):
+                memory.context(self.model, {"content": ""}, force=True)
+            inference.assert_called_once()
+            live = memory.summary, memory.messages.copy()
+        with app.session("latest") as restored:
+            self.assertEqual(live, (restored.summary, restored.messages))
+        self.assertEqual(live, ("summary", [{"role": "user", "content": "keep"}]))
+
     def crash_after_journaled_tool(self, call, prompt):
         before = set(app.session_paths(app.sessions_dir()))
         pid = os.fork()
@@ -2210,6 +2251,20 @@ class ShellTests(unittest.TestCase):
         self.project.mkdir()
         self.root = os.open(self.project, app.DIRECTORY)
         self.addCleanup(os.close, self.root)
+
+    def test_ctrl_c_stops_only_the_new_foreground_shell_job(self):
+        with contextlib.ExitStack() as stack:
+            if os.environ.get("LOCALMODEL_REQUIRE_SANDBOX_TEST") != "1":
+                stack.enter_context(patch.object(app, "sandbox_prefix", return_value=[]))
+                stack.enter_context(patch.object(app.ShellSession, "check"))
+            shell = stack.enter_context(contextlib.closing(app.ShellSession(self.root)))
+            run = {"action": "shell", "command": "sleep 60"}
+            background = shell.action(run, wait=0)["job"]
+            with patch.object(app.ShellJob, "result", side_effect=lambda *args: app.signal.raise_signal(app.signal.SIGINT)), \
+                    self.assertRaises(KeyboardInterrupt):
+                shell.action(run)
+            self.assertEqual(shell.action({"action": "poll", "job": background}, wait=0)["state"], "running")
+            self.assertTrue(shell.jobs[background + 1].done.is_set())
 
     def test_jobs_drain_bounded_output_and_stop_processes(self):
         with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):

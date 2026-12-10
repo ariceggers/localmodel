@@ -225,7 +225,9 @@ localmodel --resume --shell
 
 resume opens the saved session locally. you can read `/trace` and `/diff` while the model server is offline. the first request that uses the model checks the saved backend and model. pass `-m owner/repo:quant` to switch models while keeping the conversation. the launcher waits for a new request. shell jobs end with the old process, and recorded commands are never replayed.
 
-press ctrl+c while waiting for a model reply to return to the same prompt. `/trace` shows which tools already ran, and `/diff` shows saved changes. enter a new instruction to continue. use `/jobs` to inspect shell jobs that are still running.
+press ctrl+c to cancel the current input or interrupt a request and return to the interactive prompt. a shell command interrupted during its initial wait is stopped. ctrl+c during `/logs` stops following the output and leaves the job running. use `/jobs` to see active jobs and `/exit` or ctrl+d at an empty prompt to quit.
+
+after an interrupt, use `/trace` for recorded tool results and `/diff` for saved changes. an interrupted tool can already have changed a file when its result is unconfirmed. compaction keeps each completed summary when you interrupt and resume.
 
 if the launcher stops after recording a write, edit, move, deletion, or directory creation but before delivering its result, resume adds the operation to the conversation once. a move includes both paths. the next request can check the workspace for changes you made while the launcher was closed.
 
@@ -264,7 +266,7 @@ ask the model to run the project's tests, fix a failure, and rerun the check. to
 
 each job starts in `/workspace`, a writable mount of the launch directory. system tools under `/usr` are read-only. each job gets its own temporary home, temporary directory, and network namespace. preinstall project dependencies before starting an offline build. use a project checkout as the launch directory.
 
-`--shell` checks shell isolation at startup. manual commands work before a model is loaded. commands return combined stdout and stderr, a job id, and an exit code on completion. `/jobs` lists jobs, `/logs id` follows new output, and `/stop id` terminates a job. ctrl+c while following logs returns to the prompt. ending the session stops its jobs. the launcher keeps the latest 6,000 bytes of unread output per job and reports discarded bytes.
+`--shell` checks shell isolation at startup. manual commands work before a model is loaded. commands return combined stdout and stderr, a job id, and an exit code on completion. `/jobs` lists jobs, `/logs id` follows new output, and `/stop id` terminates a job. ending the session stops its jobs. the launcher keeps the latest 6,000 bytes of unread output per job and reports discarded bytes.
 
 ## benchmark models
 
