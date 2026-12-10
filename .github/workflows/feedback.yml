@@ -14,8 +14,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - client: qwen
-            model: qwen2.5-coder:7b
           - client: obliterated
             model: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     env:
@@ -44,19 +42,20 @@ jobs:
           grep -F 'Public example: FAIL' "$RUNNER_TEMP/replay.log"
           grep -Fm 1 'UnboundLocalError:' "$RUNNER_TEMP/replay.log"
           grep -F 'Private tests: FAIL' "$RUNNER_TEMP/replay.log"
-      - name: Score a fresh resume repair
+      - name: Repair the same archived file with public feedback and grade it privately
         env:
           XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
           XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
         run: |
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
-          sudo python3 -u benchmarks/compare_aider.py --case resume-operations --tool localmodel \
-            --model "$BENCH_MODEL" --allow-cpu --timeout 300 --output "$RUNNER_TEMP/results"
+          sudo python3 -u benchmarks/compare_aider.py \
+            --checked-repair "$RUNNER_TEMP/saved/context-budget-localmodel-02-feedback/focus.py" \
+            --model "$BENCH_MODEL" --allow-cpu --timeout 600 --output "$RUNNER_TEMP/results"
       - name: Preserve the submitted file and independent grades
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: resume-${{ matrix.client }}
+          name: checked-runtime-${{ matrix.client }}
           path: |
             ${{ runner.temp }}/results/
             ${{ runner.temp }}/replay.log
