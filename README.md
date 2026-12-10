@@ -16,11 +16,22 @@ a linux terminal coding harness for local models. open it in a project to inspec
 
 ## install
 
-on ubuntu 24.04, including ubuntu inside wsl2, run the following in the linux terminal. for nvidia on wsl2, install the gpu driver on windows first. on native linux, install the driver for your distribution. check nvidia visibility from linux with `nvidia-smi`. [wsl gpu setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl)
+install the prerequisites for your distribution. for nvidia on wsl2, install the gpu driver on windows first. on native linux, use the driver for your distribution. check gpu visibility with `nvidia-smi`. [wsl gpu setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl)
 
 ```bash
+# debian or ubuntu
 sudo apt update
 sudo apt install python3 git ca-certificates
+```
+
+```bash
+# fedora
+sudo dnf install python3 git ca-certificates tar zstd
+```
+
+install the launcher from a clone.
+
+```bash
 git clone https://github.com/ariceggers/localmodel.git
 cd localmodel
 ./localmodel update
@@ -122,7 +133,7 @@ to verify a repair with a project test, quote the command and any path containin
 
 the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals. `verified` means the supplied check failed on the original file and passed on the saved edit. `check already passed` means it passed on both versions. use a check that exercises the requested behavior.
 
-for python files, a checked repair can retry individual functions. an external edit during verification leaves the repair unverified. use `/trace` for check results and rejected edits, and `/diff` to inspect the last saved change.
+for python files, a checked repair can retry individual functions. when the command directly runs a small workspace python script, localmodel can use its source to identify the function the check exercises. an external edit during verification leaves the repair unverified. use `/trace` for check results and rejected edits, and `/diff` to inspect the last saved change.
 
 for a `/repair` target up to 8 kibibytes, the model can submit several numbered ranges in one write when the source fits in context. a complete single-page read refreshes those line numbers. localmodel checks each range against the displayed file before saving. larger files use paged reads.
 
@@ -234,7 +245,7 @@ enter `/shell ask` at the chat prompt to review each new bash command the model 
 
 this setting covers the model’s bash tool. commands you type with `/run` or supply to `/repair --check` run directly. file edits and connected mcp tools have their own permissions. after reopening a saved session, enter `/shell ask` to enable approvals again.
 
-on ubuntu, install bubblewrap with `sudo apt install bubblewrap`. add `ripgrep` if you want the `rg` shell command. on systems with codex installed, the launcher can also use its bundled bubblewrap executable. run the isolation and model checks before opening shell chat.
+install bubblewrap with `sudo apt install bubblewrap` on debian or ubuntu, or `sudo dnf install bubblewrap` on fedora. add `ripgrep` for the `rg` shell command. on systems with codex installed, the launcher can also use its bundled bubblewrap executable. run the isolation and model checks before opening shell chat.
 
 ```bash
 localmodel --shell --test-only
