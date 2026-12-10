@@ -1,14 +1,19 @@
-name: Recheck the incomplete edit loop with the same abliterated model
+name: Replay a missing edit field with a constrained response
 on:
   workflow_dispatch:
   push:
     branches: ['bench/run-reviewed/resume-observation']
 permissions:
   contents: read
+  actions: read
 jobs:
-  repair:
+  probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [json, schema]
     env:
       MODEL: hf.co/mradermacher/Qwen2.5-Coder-7B-Instruct-OBLITERATED-GGUF:Q4_K_M
     steps:
@@ -16,33 +21,25 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Validate the starting file and isolated graders
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap zstd
-          sudo python3 benchmarks/compare_aider.py --case resume-operations --verify
-          python3 - <<'PY'
-          import os, runpy
-          from pathlib import Path
-          b = runpy.run_path("benchmarks/compare_aider.py")
-          issue = next(i for i in b["ISSUES"] if i.name == "resume-operations")
-          original = b["inputs"](issue)[1]
-          (Path(os.environ["RUNNER_TEMP"])/"focus.py").write_bytes(b["focus"](original, issue.symbols).encode())
-          PY
-          echo "8cc437fcbf3b29e28bc2e3d7169435cff4cf26d7207bc0c248b2b56c1258bf96  $RUNNER_TEMP/focus.py" | sha256sum --check
-      - name: Start the local inference server
-        id: runtime
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48628620814
+          name: obliterated-paired
+          path: ${{ runner.temp }}/prior
+      - name: Test a correction against the same interrupted edit
         env:
           XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
           XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
-        run: python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
-      - name: Run the repair and grade the saved bytes
         run: |
-          trap 'if test -d "$RUNNER_TEMP/results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results"; fi' EXIT
-          sudo python3 -u benchmarks/compare_aider.py --case resume-operations --tool localmodel --feedback-pairs 1 --replay-draft "$RUNNER_TEMP/focus.py" \
-            --model "$MODEL" --allow-cpu --timeout 300 --output "$RUNNER_TEMP/results"
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap zstd
+          python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
+          trap 'if test -d "$RUNNER_TEMP/result"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/result"; fi' EXIT
+          sudo env MODEL="$MODEL" python3 -u benchmarks/probe_edit_schema.py \
+            "$RUNNER_TEMP/prior/resume-operations-localmodel-01-feedback" "${{ matrix.format }}" "$RUNNER_TEMP/result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: obliterated-paired
-          path: ${{ runner.temp }}/results/
+          name: edit-${{ matrix.format }}
+          path: ${{ runner.temp }}/result/
