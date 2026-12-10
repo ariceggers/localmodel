@@ -1,45 +1,56 @@
-name: Real model feedback benchmark
+name: Verify distro shell isolation
 on:
   workflow_dispatch:
   push:
-    branches: ['bench/run-reviewed/**']
+    branches: ['bench/run-reviewed/distro-shell']
 permissions:
   contents: read
 jobs:
-  feedback:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
+  distro:
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        include:
+          - image: debian:12
+            runner: ubuntu-22.04
+          - image: fedora:43
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      IMAGE: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Prepare the sandbox and Ollama
-        env:
-          XDG_DATA_HOME: ${{ runner.temp }}/localmodel-data
-          XDG_STATE_HOME: ${{ runner.temp }}/localmodel-state
+      - name: Prepare the distribution filesystem
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap zstd
-          python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
-          curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
-            -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Run one matched pair with the real model
-        env:
-          TRIAL_SECONDS: ${{ github.event_name == 'push' && '300' || '1800' }}
+          docker build --build-arg IMAGE="$IMAGE" -t localmodel-distro - <<'EOF'
+          ARG IMAGE
+          FROM ${IMAGE}
+          RUN if command -v apt-get >/dev/null; then apt-get update && apt-get install -y python3 git bubblewrap util-linux; else dnf -y install python3 git bubblewrap util-linux-core; fi
+          EOF
+          container=$(docker create localmodel-distro /bin/true)
+          mkdir "$RUNNER_TEMP/rootfs"
+          docker export "$container" | sudo tar -x -C "$RUNNER_TEMP/rootfs"
+      - name: Require live shell and namespace tests using distribution packages
         run: |
-          trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
-          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
-            --model qwen2.5-coder:7b --allow-cpu --timeout "$TRIAL_SECONDS" --output "$RUNNER_TEMP/feedback-results"
-      - name: Preserve the report, patches, and logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: feedback-pair-${{ matrix.pair }}
-          path: ${{ runner.temp }}/feedback-results/
-          if-no-files-found: warn
-          retention-days: 14
+          sudo unshare --mount --propagation private bash -se -- "$RUNNER_TEMP/rootfs" "$GITHUB_WORKSPACE" <<'EOF'
+          rootfs=$1
+          mount --bind "$rootfs" "$rootfs"
+          mkdir -p "$rootfs/src" "$rootfs/oldroot"
+          mount --bind "$2" "$rootfs/src"
+          mount -o remount,bind,ro "$rootfs/src"
+          mount -t proc proc "$rootfs/proc"
+          mount --rbind /dev "$rootfs/dev"
+          cd "$rootfs"
+          pivot_root . oldroot
+          cd /
+          umount -l /oldroot
+          cd /src
+          uname -r
+          cat /etc/os-release
+          python3 --version
+          bwrap --version
+          LOCALMODEL_REQUIRE_SANDBOX_TEST=1 python3 -B -m unittest discover -s tests -v
+          EOF
