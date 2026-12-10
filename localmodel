@@ -1026,7 +1026,7 @@ def perform(root, call, *, repair=None, reads=None, preview=None):
             if action == "submit":
                 candidate = repair.apply_submission(contents, call.get("edits"))
             else:
-                candidate = call["text"] if action == "write" else call["new"]
+                candidate = call.get("text" if action == "write" else "new")
                 if not isinstance(candidate, str):
                     raise ValueError("Provide replacement text as a string.")
                 if action == "edit":
@@ -1722,6 +1722,26 @@ def decode_reply(text):
     return json.loads(fenced[1] if fenced else text)
 
 
+def parse_action_reply(text):
+    try:
+        call = decode_reply(text)
+    except (ValueError, RecursionError):
+        call = None
+    if isinstance(call, dict):
+        if "action" not in call and isinstance(call.get("answer"), str):
+            return call
+        action = call.get("action")
+        if isinstance(action, str):
+            if action == "edit" and not isinstance(call.get("new"), str):
+                raise ValueError('No edit applied. Resend the edit with its path, its old text or shown line, '
+                                 'and a "new" string containing the replacement.')
+            if action == "write" and not isinstance(call.get("text"), str):
+                raise ValueError('No write applied. Resend the write with its path and a "text" string '
+                                 'containing the complete file contents.')
+            return call
+    raise ValueError('Return one JSON object: {"answer":"your reply"} or a documented tool action.')
+
+
 def final_text(model, messages, usage):
     """A reporting request can return prose or an answer envelope. It cannot dispatch tools."""
     answer = chat(model, messages, usage=usage, plain_text=True).strip()
@@ -1877,18 +1897,16 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
         else:
             memory.add("assistant", content)
             try:
-                call = decode_reply(content)
-                if not isinstance(call, dict) or not (isinstance(call.get("answer"), str) or isinstance(call.get("action"), str)):
-                    raise ValueError("Expected an answer or action.")
-            except (ValueError, RecursionError):
+                call = parse_action_reply(content)
+            except ValueError as exc:
                 last_file_call = None
                 invalid_replies += 1
-                hint = 'Return one JSON object: {"answer":"your reply"} or a documented tool action.'
+                hint = str(exc)
                 memory.add("user", hint)
                 if trace is not None:
                     trace.append({"event": "invalid reply", "error": hint, "reply_excerpt": excerpt(content, 160)})
                 if invalid_replies == 3:
-                    raise LauncherError("Stopped after three consecutive invalid model replies. Inspect /trace.")
+                    raise LauncherError(f"Stopped after three consecutive invalid model replies. {hint} Inspect /trace.")
                 continue
         if "action" not in call and not call["answer"].strip():
             if last_file_call is None or last_file_call["action"] == "read":
