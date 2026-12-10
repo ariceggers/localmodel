@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare file editing on five historical localmodel regressions using one Ollama model."""
+"""Compare file editing on historical localmodel regressions using one Ollama model."""
 
 import argparse
 import ast
@@ -7,6 +7,7 @@ import difflib
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -70,6 +71,12 @@ ISSUES = (
           "A model can spend all 24 turns returning prose. Accept a JSON object inside a Markdown JSON fence. "
           "After three consecutive malformed replies raise a descriptive LauncherError mentioning three, "
           "leave a short reply_excerpt in the trace, and reset the counter on a valid action."),
+    Issue("resume-operations", "e601e3c4a6eeafd1bfe6a97fd92d21799c14e85d", ("session",),
+          ("LaunchTests.test_resume_delivers_completed_move_mkdir_and_delete_results_once",
+           "LaunchTests.test_resume_does_not_report_failed_or_unconfirmed_edits_as_saved"),
+          "A process can exit after recording a completed move, mkdir or delete but before delivering the "
+          "tool result to chat. On resume, extend the existing receipt to cover those operations. Include "
+          "both paths for a move. Deliver it once, skip failed or incomplete operations and never repeat the edit."),
 )
 
 # Use the same reconstructed launcher as the private grader, including its module globals.
@@ -101,9 +108,14 @@ def definitions(source):
     return {node.name: node for node in ast.parse(source).body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
 
 
+def source_lines(source):
+    # AST line numbers count CR, LF and CRLF, including inside multiline strings.
+    return list(io.StringIO(source, newline=""))
+
+
 def block(source, node):
     start = min([node.lineno] + [dec.lineno for dec in node.decorator_list])
-    return "".join(source.splitlines(keepends=True)[start - 1:node.end_lineno])
+    return "".join(source_lines(source)[start - 1:node.end_lineno])
 
 
 def focus(source, symbols):
@@ -124,12 +136,15 @@ def apply_edit(baseline, submitted, symbols):
     if not all(isinstance(n, permitted) for n in tree.body):
         raise ValueError("Only imports and the supplied top-level definitions are supported.")
     imports = [ast.get_source_segment(submitted, n) for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
-    lines = baseline.splitlines(keepends=True)
+    lines = source_lines(baseline)
+    original_imports = {row.rstrip("\r\n") for row in lines}
     for name in sorted(symbols, key=lambda s: original[s].lineno, reverse=True):
         node = original[name]
         start = min([node.lineno] + [d.lineno for d in node.decorator_list])
-        lines[start - 1:node.end_lineno] = [block(submitted, edited[name]).rstrip() + "\n"]
-    new_imports = [line for line in imports if line not in baseline.splitlines()]
+        last = lines[node.end_lineno - 1]
+        ending = last[len(last.rstrip("\r\n")):]
+        lines[start - 1:node.end_lineno] = [block(submitted, edited[name]).rstrip("\r\n") + ending]
+    new_imports = [line for line in imports if line not in original_imports]
     import_line = next(n.lineno for n in ast.parse(baseline).body if isinstance(n, (ast.Import, ast.ImportFrom)))
     lines[import_line - 1:import_line - 1] = [line + "\n" for line in new_imports]
     return "".join(lines)
@@ -218,6 +233,32 @@ def inputs(issue):
     return parent, baseline, tests
 
 
+def read_candidate(path):
+    root = os.open(path.parent, app.DIRECTORY)
+    try:
+        return app.bench_read(root, path.name)
+    finally:
+        os.close(root)
+
+
+def regrade(issue, path):
+    _, baseline, tests = inputs(issue)
+    draft = read_candidate(path)
+    print(f"{issue.name} | sha256 {hashlib.sha256(draft.encode()).hexdigest()}", flush=True)
+    try:
+        submitted = apply_edit(baseline, draft, issue.symbols)
+    except (ValueError, SyntaxError, RecursionError) as exc:
+        print(f"Reconstruction failed: {app.terminal_text(str(exc))}")
+        return False
+    public_passed = True
+    if issue.name == "context-budget":
+        public_passed, log = public_example(submitted)
+        print(f"Public example: {'PASS' if public_passed else 'FAIL'}\n{app.terminal_text(log)}", flush=True)
+    passed, log = grade(submitted, tests, issue.tests)
+    print(f"Private tests: {'PASS' if passed else 'FAIL'}\n{app.terminal_text(log)}", flush=True)
+    return public_passed and passed
+
+
 def verify(issues):
     for issue in issues:
         _, baseline, tests = inputs(issue)
@@ -276,18 +317,19 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
             reads = [e for e in worker["events"] if e.get("action") == "read" and e.get("path") in ("focus.py", "./focus.py") and "error" not in e]
             result["model_read_target"] = any("reason" not in e for e in reads)
             result["recovery_read"] = any(e.get("reason") == "repair target unchanged" for e in reads)
-        root = os.open(project, app.DIRECTORY)
-        draft = None
         try:
-            draft = app.bench_read(root, "focus.py")
-            result["changed"] = draft != initial
+            draft = read_candidate(project / "focus.py")
+        except (ValueError, OSError) as exc:
+            result.update(passed=False, grading_error=str(exc))
+            return result, None, None
+        (result_dir / "focus.py").write_bytes(draft.encode("utf-8"))
+        result["changed"] = draft != initial
+        try:
             submitted = apply_edit(baseline, draft, issue.symbols)
-        except (ValueError, SyntaxError, OSError, RecursionError) as exc:
+        except (ValueError, SyntaxError, RecursionError) as exc:
             result.update(passed=False, grading_error=str(exc))
             return result, draft, None
-        finally:
-            os.close(root)
-    patch = difflib.unified_diff(baseline.splitlines(True), submitted.splitlines(True), "a/localmodel", "b/localmodel")
+    patch = difflib.unified_diff(source_lines(baseline), source_lines(submitted), "a/localmodel", "b/localmodel")
     (result_dir / "candidate.patch").write_text("".join(patch))
     passed, output = grade(submitted, tests, issue.tests)
     (result_dir / "tests.log").write_text(output)
@@ -311,8 +353,6 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         if pair is not None:
             entry.update(pair=pair, condition=condition, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
                          public_passed=None)
-            if draft is not None:
-                (output / folder / "focus.py").write_text(draft, encoding="utf-8")
             if submitted is not None:
                 entry["public_passed"], feedback = public_example(submitted)
                 (output / folder / "public.log").write_text(feedback + "\n", encoding="utf-8")
@@ -379,6 +419,8 @@ def paired_summary(entries, pair_numbers, score="passed"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true", help="Verify the broken and fixed controls, without inference.")
+    parser.add_argument("--regrade", type=Path, metavar="FILE",
+                        help="Grade a saved focus.py against --case without starting a model.")
     parser.add_argument("--model", default="qwen2.5-coder:7b", help="Native Ollama tag shared by both tools.")
     parser.add_argument("--aider", default="aider", help="Path to the Aider executable.")
     parser.add_argument("--tool", choices=("localmodel", "aider"), help="Run only this client (default: both).")
@@ -396,6 +438,12 @@ def main():
     parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
+    if args.regrade is not None:
+        if (not args.case or args.verify or args.feedback_pairs is not None or args.pair_start is not None
+                or args.checked_repair or args.replay_draft or args.check_feedback or args.tool or args.output):
+            parser.error("--regrade requires one --case and runs independently of inference and --verify.")
+        issue = next(i for i in ISSUES if i.name == args.case)
+        sys.exit(0 if regrade(issue, args.regrade) else 1)
     if args.check_feedback and (not args.feedback_pairs or args.tool not in (None, "localmodel")):
         parser.error("--check-feedback requires --feedback-pairs with localmodel.")
     if args.checked_repair is not None:
@@ -444,11 +492,7 @@ def main():
         candidate_path = args.replay_draft or args.checked_repair
         if candidate_path is not None:
             try:
-                root = os.open(candidate_path.parent, app.DIRECTORY)
-                try:
-                    draft = app.bench_read(root, candidate_path.name)
-                finally:
-                    os.close(root)
+                draft = read_candidate(candidate_path)
                 replay = draft, apply_edit(baseline, draft, issue.symbols)
             except (OSError, ValueError, SyntaxError, RecursionError) as exc:
                 parser.error(f"Cannot replay {candidate_path}: {exc}")
@@ -477,12 +521,10 @@ def main():
         parent, source, tests = inputs(issue)
         initial, _ = replay
         folder = output / "checked-repair"
-        entry, draft, submitted = trial(issue, source, tests, "localmodel", model, None, folder,
+        entry, _, submitted = trial(issue, source, tests, "localmodel", model, None, folder,
                                         args.timeout, initial, checked=True)
         entry.update(base_commit=parent, reference_commit=issue.fix, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
                      public_passed=None)
-        if draft is not None:
-            (folder / "focus.py").write_bytes(draft.encode())
         if submitted is not None:
             entry["public_passed"], log = public_example(submitted)
             (folder / "public.log").write_text(log + "\n")

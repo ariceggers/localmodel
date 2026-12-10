@@ -139,6 +139,12 @@ def main(aider):
                 if result.returncode or not entry["passed"] or entry["tool"] != tool:
                     log = folder / (issue.name + "-" + tool) / "agent.log"
                     raise RuntimeError(f"{tool} failed: {entry}\n{log.read_text()[-4000:]}")
+                saved = folder / (issue.name + "-" + tool) / "focus.py"
+                before = saved.read_bytes()
+                request_count = len(requests)
+                subprocess.run([sys.executable, str(bench["SCRIPT"]), "--case", issue.name,
+                                "--regrade", str(saved)], check=True)
+                assert saved.read_bytes() == before and len(requests) == request_count
                 calls = requests[start:]
                 assert calls and all(p["model"] == model and p["options"]["num_ctx"] == 8192
                                      and p["options"]["temperature"] == 0 and p["options"]["num_predict"] == 2048
@@ -177,6 +183,10 @@ def main(aider):
             text = text.replace("if len(raw) <= limit:", "if len(raw) <= limit - len(marker):", 1)
             original = text.replace("\n", "\r\n").encode()
             saved.write_bytes(original)
+            result = subprocess.run([sys.executable, str(bench["SCRIPT"]), "--case", budget.name,
+                                     "--regrade", str(saved)], capture_output=True, text=True)
+            assert result.returncode == 1 and saved.read_bytes() == original
+            assert all(mark in result.stdout for mark in ("Public example: FAIL", "UnboundLocalError", "Private tests: FAIL"))
             replay = Path(temp) / "replay"
             start = len(revision_prompts)
             subprocess.run([sys.executable, str(bench["SCRIPT"]), "--feedback-pairs", "1", "--replay-draft", str(saved),

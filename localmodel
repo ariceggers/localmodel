@@ -2085,7 +2085,9 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
             i, = matches
             line = code_lines[i]
             indent = line[:len(line) - len(line.lstrip())]
-            added = textwrap.indent(textwrap.dedent(edit["code"]).strip("\n"), indent).splitlines()
+            insertion = edit["code"].replace("\r\n", "\n").replace("\r", "\n")
+            relative = textwrap.dedent(insertion).strip("\n")
+            added = [indent + row if row.strip() else row for row in relative.split("\n")] if relative else []
             if mode == "before":
                 added.append(line)
             elif mode == "after":

@@ -382,6 +382,21 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("assert total", observed[1])
         self.assertIn(b"        if n < 0:\r\n            raise ValueError(n)\r\n", source.read_bytes())
 
+    def test_checked_method_repair_preserves_separators_inside_string_literals(self):
+        path = self.work / "label.py"
+        original = b'class Label:\r\n    def value(self):\r\n        return "old"\r\n'
+        for separator in ("\u2028", "\x85", "\f"):
+            with self.subTest(separator=repr(separator)):
+                path.write_bytes(original)
+                literal = '"first' + separator + 'second"'
+                expected = original.replace(b'"old"', literal.encode())
+                proposal = {"edits": [{"replace": 'return "old"', "code": "return " + literal}]}
+                with patch.object(app, "chat", return_value=json.dumps(proposal)):
+                    outcome = app.checked_repair("model", self.root, app.Conversation(), path.name,
+                                                 "Fix Label.value", lambda: (path.read_bytes() == expected, ""), [], {})
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(outcome, "verified")
+
     def test_checked_paged_repair_can_only_write_the_named_target(self):
         path = self.work / "large"
         path.write_text("old\n" + ("x" * 65536))

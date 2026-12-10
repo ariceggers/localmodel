@@ -26,9 +26,9 @@ python3 benchmarks/compare_aider.py --verify
 python3 benchmarks/compare_aider.py --aider "$HOME/.local/share/localmodel/aider-venv/bin/aider"
 ```
 
-the default model is `qwen2.5-coder:7b`. the runner starts or reuses local ollama, downloads missing weights, checks gpu allocation, and runs ten unattended trials. use `--model name:tag` for another ollama tag (including `hf.co/owner/repo:quant`) or `--case search-lines` for two trials. both clients request 8,192 context tokens, temperature zero, and up to 2,048 output tokens per response. each gets five minutes per trial by default. supply `--timeout seconds` to change it.
+the default model is `qwen2.5-coder:7b`. the runner starts or reuses local ollama, downloads missing weights, checks gpu allocation, and runs twelve unattended trials. use `--model name:tag` for another ollama tag (including `hf.co/owner/repo:quant`) or `--case search-lines` for two trials. both clients request 8,192 context tokens, temperature zero, and up to 2,048 output tokens per response. each gets five minutes per trial by default. supply `--timeout seconds` to change it.
 
-the five cases cover search line numbering, utf-8 context budgets, the repair grader, git ignore rules, and malformed model replies. to fit small context windows, both clients receive the same editable definitions extracted from the historical launcher and the same issue text. the localmodel trial uses its file-tool loop. aider uses diff edits with automatic lint, tests, and shell suggestions disabled. neither receives the regression tests. the grader reinserts edits in the starting launcher and runs two original tests in a fresh bubblewrap sandbox. `--verify` checks that every baseline reproduces its defect and every reference edit passes. this measures focused repairs with file locations supplied.
+the six cases cover search line numbering, utf-8 context budgets, the repair grader, git ignore rules, malformed model replies, and recovery after a file operation was interrupted. to fit small context windows, both clients receive the same editable definitions extracted from the historical launcher and the same issue text. the localmodel trial uses its file-tool loop. aider uses diff edits with automatic lint, tests, and shell suggestions disabled. neither receives the regression tests. the grader reinserts edits in the starting launcher and runs two original tests in a fresh bubblewrap sandbox. `--verify` checks that every baseline reproduces its defect and every reference edit passes. this measures focused repairs with file locations supplied.
 
 to rerun a single localmodel trial after changing the harness, use the same model tag as the earlier report. this command only requires localmodel's benchmark dependencies.
 
@@ -36,7 +36,17 @@ to rerun a single localmodel trial after changing the harness, use the same mode
 python3 benchmarks/compare_aider.py --tool localmodel --case context-budget --model qwen2.5-coder:7b
 ```
 
-results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in a timestamped directory. override it with `--output new_directory`. `report.json` records model digest, hardware, versions, commits, wall time, process status, and patch scores after each trial. each tool has its own log, proposed patch when available, and test output. timing includes client startup and excludes model preparation and grading. compare both scores and logs. a single run is ten attempts on five issues. results stay on your machine.
+results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in a timestamped directory. override it with `--output new_directory`. `report.json` records model digest, hardware, versions, commits, wall time, process status, and patch scores after each trial. each tool has its own log, proposed patch when available, and test output. timing includes client startup and excludes model preparation and grading. compare both scores and logs. results stay on your machine.
+
+## isolate one failed repair
+
+each attempt saves the submitted `focus.py` if the file is readable, including after a timeout or syntax error. use `agent_status` and `changed` in `report.json` to see whether the process finished and whether it edited the file. `agent-trace.json` records localmodel's tool calls and rejections. `tests.log` contains the private test failures when grading ran.
+
+to reproduce a score, pass the saved file and the case name. this prints the file hash and runs the historical tests in bubblewrap. for `context-budget`, it also runs the public example separately. the command requires a full git clone and bubblewrap. it runs offline and exits nonzero for an invalid or failing submission.
+
+```bash
+python3 benchmarks/compare_aider.py --case context-budget --regrade /path/to/focus.py
+```
 
 ## measure whether a failing example helps
 
