@@ -1,18 +1,18 @@
-name: Real model feedback benchmark
+name: Four held-out repairs with localmodel
 on:
   workflow_dispatch:
   push:
-    branches: ['bench/run-reviewed/**']
+    branches: ['bench/run-reviewed/four-repair-cases']
 permissions:
   contents: read
 jobs:
   feedback:
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        pair: [1, 2, 3]
+        issue: [search-lines, repair-grader, git-ignores, reply-recovery]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -28,18 +28,18 @@ jobs:
           python3 -c 'import runpy; runpy.run_path("localmodel")["connect"]()'
           curl --fail --silent --show-error http://127.0.0.1:11434/api/pull \
             -d '{"model":"qwen2.5-coder:7b","stream":false}' | python3 -c 'import json, sys; assert json.load(sys.stdin)["status"] == "success"'
-      - name: Run one matched pair with the real model
+      - name: Run one repair and grade the saved file
         env:
           TRIAL_SECONDS: ${{ github.event_name == 'push' && '300' || '1800' }}
         run: |
           trap 'if test -d "$RUNNER_TEMP/feedback-results"; then sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/feedback-results"; fi' EXIT
-          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --feedback-pairs 1 --pair-start ${{ matrix.pair }} \
+          sudo /usr/bin/python3 -u benchmarks/compare_aider.py --tool localmodel --case ${{ matrix.issue }} \
             --model qwen2.5-coder:7b --allow-cpu --timeout "$TRIAL_SECONDS" --output "$RUNNER_TEMP/feedback-results"
       - name: Preserve the report, patches, and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: feedback-pair-${{ matrix.pair }}
+          name: repair-${{ matrix.issue }}
           path: ${{ runner.temp }}/feedback-results/
           if-no-files-found: warn
           retention-days: 14
