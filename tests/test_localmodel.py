@@ -600,7 +600,7 @@ class ReviewTests(unittest.TestCase):
         other = self.work / "other.py"
         app.file_tool(self.root, {"action": "write", "path": other.name, "text": "items = ["}, failures, repair)
         self.assertEqual(other.read_text(), "items = [")
-        with self.assertRaisesRegex(ValueError, "only for a shown repair target line"):
+        with self.assertRaisesRegex(ValueError, "only for a line shown"):
             app.file_tool(self.root, {"action": "edit", "path": other.name, "line": 1, "new": ""}, failures, repair)
         source.write_text("items = [")
         act("read")
@@ -619,6 +619,39 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(chat.call_count, 9)
         self.assertEqual(source.read_text(), "result = 0\n")
         self.assertIn("five edit mismatches", memory.last_trace["outcome"])
+
+    def test_ordinary_line_retry_is_scoped_to_the_file_and_preserves_later_edits(self):
+        path = self.work / "guide.md"
+        path.write_bytes(b"Use two workers.\r\n# user note\r\n")
+        other = self.work / "other.md"
+        other.write_bytes(path.read_bytes())
+        previews = {}
+        def edit(name, **args):
+            return app.file_tool(self.root, {"action": "edit", "path": name, **args}, previews)
+        miss = edit(path.name, old="wrong text", new="Use four workers.")
+        self.assertIn({"line": 1, "text": "Use two workers."}, miss["lines"])
+        with self.assertRaisesRegex(ValueError, "only for a line shown"):
+            edit(other.name, line=1, new="unrelated replacement")
+        path.write_bytes(path.read_bytes() + b"another note\r\n")
+        with self.assertRaisesRegex(ValueError, "file has changed"):
+            edit(path.name, line=1, new="Use four workers.")
+        edit(path.name, old="wrong text", new="Use four workers.")
+        app.file_tool(self.root, {"action": "read", "path": path.name}, previews)
+        self.assertTrue(edit(path.name, line=1, new="Use four workers.")["ok"])
+        self.assertEqual(path.read_bytes(), b"Use four workers.\r\n# user note\r\nanother note\r\n")
+        self.assertEqual(other.read_bytes(), b"Use two workers.\r\n# user note\r\n")
+
+    def test_ordinary_edit_misses_remain_bounded_across_rereads(self):
+        path = self.work / "guide.md"
+        path.write_text("existing line\n")
+        previews = {}
+        miss = {"action": "edit", "path": path.name, "old": "missing line", "new": "new line"}
+        for _ in range(4):
+            app.file_tool(self.root, miss, previews)
+            app.file_tool(self.root, {"action": "read", "path": path.name}, previews)
+        with self.assertRaisesRegex(app.LauncherError, "five edit mismatches"):
+            app.file_tool(self.root, miss, previews)
+        self.assertEqual(path.read_text(), "existing line\n")
 
     def test_stale_edit_loop_stops_before_turn_limit_and_saves_the_reason(self):
         source = self.work / "focus.py"
@@ -1007,6 +1040,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(caught.exception.errno, app.errno.ENOSYS)
         self.assertEqual(list(self.work.iterdir()), [source])
         self.assertEqual(source.read_text(), "draft")
+        with self.assertRaises(FileNotFoundError) as missing:
+            self.tool("move", "missing", to="free")
+        self.assertEqual((missing.exception.filename, missing.exception.filename2), ("missing", "free"))
 
     def test_paged_read_and_ambiguous_edit(self):
         text = "é" * app.PAGE + "\r\nhello"

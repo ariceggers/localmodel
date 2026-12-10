@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Offer the same checked line replacements in ordinary edits as in named repairs. Bound repeated mismatches across rereads and show both paths when a move source is missing.
+
 - Restore the result of a completed move, directory creation, or deletion when a process stops before the model receives it.
 
 - Preserve occupied move destinations, including when two moves race for the same name.

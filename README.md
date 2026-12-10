@@ -110,7 +110,7 @@ the `write` tool can create a file directly. to replace an existing file, the mo
 
 localmodel serializes its own replacements and checks the destination immediately before renaming the prepared file. other programs that write during that final check and rename can still race with it. new file creation atomically reserves the name.
 
-an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. after two mismatches on the same file, the model must read it again before editing or overwriting it. if it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
+an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns an excerpt, a read offset, and nearby numbered lines when available. the model can replace a shown line while the file still matches that preview. after two misses, another exact edit or full write requires a reread. five misses at the same location in unchanged contents stop the request, even across rereads.
 
 to verify a repair with a project test, quote the command and any path containing spaces.
 

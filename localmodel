@@ -551,6 +551,8 @@ def rename_noreplace(src_fd, source, dst_fd, destination):
         raise OSError(errno.ENOSYS, "Atomic no-replace rename is unavailable", destination)
     if rename(src_fd, src, dst_fd, dst, 1) != 0:  # RENAME_NOREPLACE
         error = ctypes.get_errno()
+        if error == errno.ENOENT:
+            raise FileNotFoundError(error, os.strerror(error), source, None, destination)
         raise OSError(error, os.strerror(error), destination)
 
 
@@ -750,13 +752,62 @@ class RepeatedSyntaxError(LauncherError):
     """The same proposed file failed the Python compiler three times."""
 
 
-class RepairTarget:
-    def __init__(self, path, *, expected_digest=None):
+class EditPreview:
+    def __init__(self, path):
         self.path = str(Path(path))
         self.snapshot = None
         self.lines = {}
         self.last_miss = None
         self.misses = 0
+        self.misses_since_read = 0
+        self.read_offset = 0
+
+    def offer_lines(self, contents, position, old):
+        self.snapshot = hashlib.sha256(contents.encode()).digest()
+        location = (self.snapshot, position if position >= 0 else old)
+        self.misses = self.misses + 1 if location == self.last_miss else 1
+        self.last_miss = location
+        if self.misses >= 5:
+            raise LauncherError(f"Stopped after five edit mismatches at the same location in {self.path!r}.")
+        position = max(0, position)
+        self.lines.clear()
+        near = []
+        start = 0
+        for number, raw in enumerate(io.StringIO(contents, newline=""), 1):
+            if start > position + 240:
+                break
+            end = start + len(raw)
+            body = raw.rstrip("\r\n")
+            if end > position - 120 and len(body) <= 400:
+                distance = max(start - position, position - end + 1, 0)
+                near.append((distance, number, start, body))
+            start = end
+        shown = []
+        closest = sorted(near)[:5]
+        for _, number, start, body in sorted(closest, key=lambda row: row[1]):
+            self.lines[number] = (start, start + len(body))
+            shown.append({"line": number, "text": body})
+        if not shown:
+            return {}
+        example = {"action": "edit", "path": self.path, "line": closest[0][1], "new": "replacement with indentation"}
+        return {"lines": shown, "hint": "Choose a shown line and supply its replacement. Example: "
+                + json.dumps(example) + ". You may use multiple replacement lines."}
+
+    def replace_line(self, contents, number, new):
+        if type(number) is not int or number not in self.lines:
+            raise ValueError("Choose a line shown in the latest edit mismatch for this target.")
+        if hashlib.sha256(contents.encode()).digest() != self.snapshot:
+            raise ValueError("The file has changed since those lines were shown. Read it and retry an exact edit.")
+        start, end = self.lines[number]
+        ending = re.match(r"\r\n|\r|\n", contents[end:end + 2])
+        if ending:
+            new = new.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").replace("\n", ending[0])
+        return contents[:start] + new + contents[end:]
+
+
+class RepairTarget(EditPreview):
+    def __init__(self, path, *, expected_digest=None):
+        super().__init__(path)
         self.submit_source = None
         self.expected_digest = expected_digest
         self.rejections = Counter()
@@ -822,61 +873,20 @@ class RepairTarget:
             consumed = end
         return "".join(parts + lines[consumed:])
 
-    def offer_lines(self, contents, position, old):
-        self.snapshot = hashlib.sha256(contents.encode()).digest()
-        location = (self.snapshot, position if position >= 0 else old)
-        self.misses = self.misses + 1 if location == self.last_miss else 1
-        self.last_miss = location
-        if self.misses >= 5:
-            raise LauncherError(f"Stopped after five edit mismatches at the same location in {self.path!r}.")
-        position = max(0, position)
-        self.lines.clear()
-        near = []
-        start = 0
-        for number, raw in enumerate(io.StringIO(contents, newline=""), 1):
-            if start > position + 240:
-                break
-            end = start + len(raw)
-            body = raw.rstrip("\r\n")
-            if end > position - 120 and len(body) <= 400:
-                distance = max(start - position, position - end + 1, 0)
-                near.append((distance, number, start, body))
-            start = end
-        shown = []
-        closest = sorted(near)[:5]
-        for _, number, start, body in sorted(closest, key=lambda row: row[1]):
-            self.lines[number] = (start, start + len(body))
-            shown.append({"line": number, "text": body})
-        if not shown:
-            return {}
-        return {"lines": shown, "hint": 'To replace a shown line, use {"action":"edit","path":"filename",'
-                '"line":N,"new":"replacement with indentation"}. You may use multiple replacement lines.'}
 
-    def replace_line(self, contents, number, new):
-        if type(number) is not int or number not in self.lines:
-            raise ValueError("Choose a line shown in the latest edit mismatch for this target.")
-        if hashlib.sha256(contents.encode()).digest() != self.snapshot:
-            raise ValueError("The file has changed since those lines were shown. Read it and retry an exact edit.")
-        start, end = self.lines[number]
-        ending = re.match(r"\r\n|\r|\n", contents[end:end + 2])
-        if ending:
-            new = new.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").replace("\n", ending[0])
-        return contents[:start] + new + contents[end:]
-
-
-def apply_text_edit(contents, call, new, repair):
+def apply_text_edit(contents, call, new, preview):
     if "line" in call:
-        if repair is None or "old" in call:
-            raise ValueError("Use line only for a shown repair target line, without old.")
-        return repair.replace_line(contents, call["line"], new)
+        if preview is None or not preview.lines or "old" in call:
+            raise ValueError("Use line only for a line shown by a previous edit mismatch on this file, without old.")
+        return preview.replace_line(contents, call["line"], new)
     old = call.get("old")
     if not isinstance(old, str) or not old:
         raise ValueError("Provide nonempty old text and a replacement string.")
     position = contents.find(old)
     if position < 0 or contents.find(old, position + 1) >= 0:
         mismatch = EditMismatch(contents, old, position)
-        if repair is not None:
-            mismatch.recovery = repair.offer_lines(contents, mismatch.position, old)
+        if preview is not None:
+            mismatch.recovery = preview.offer_lines(contents, mismatch.position, old)
         raise mismatch
     return contents.replace(old, new, 1)
 
@@ -897,7 +907,7 @@ def write_needs_read(path, reason, offset=0):
             "read_required": True, "suggested_read": {"action": "read", "path": path, "offset": offset}}
 
 
-def perform(root, call, *, repair=None, reads=None):
+def perform(root, call, *, repair=None, reads=None, preview=None):
     action = call["action"]
     if action == "overview":
         return project_overview(root)
@@ -962,7 +972,7 @@ def perform(root, call, *, repair=None, reads=None):
                 if not isinstance(candidate, str):
                     raise ValueError("Provide replacement text as a string.")
                 if action == "edit":
-                    candidate = apply_text_edit(contents, call, candidate, repair)
+                    candidate = apply_text_edit(contents, call, candidate, repair or preview)
             identical = candidate == contents
             if action == "write" and original is not None and repair is not None:
                 identical = hashlib.sha256(candidate.encode()).digest() == digest
@@ -1014,16 +1024,19 @@ def file_tool(root, call, failed_edits, repair=None, *, reads=None):
     key = str(Path(path))
     if repair is not None and key != repair.path:
         repair = None
-    failures, offset = failed_edits.get(key, (0, 0))
-    offered_line = repair is not None and action == "edit" and "line" in call
-    if failures >= 2 and action in ("edit", "write") and not offered_line:
+    preview = failed_edits.get(key)
+    if action == "edit" and preview is None:
+        preview = failed_edits[key] = repair or EditPreview(key)
+    offered_line = preview is not None and preview.lines and action == "edit" and "line" in call
+    if preview is not None and preview.misses_since_read >= 2 and action in ("edit", "write") and not offered_line:
+        offset = preview.read_offset
         hint = f"Read {path!r} before editing it again. Use character offset {offset}."
-        if failures >= 3:
+        if preview.misses_since_read >= 3:
             raise LauncherError(f"Stopped after repeated edits without reading the file. {hint}")
-        failed_edits[key] = (3, offset)
+        preview.misses_since_read = 3
         return {"error": hint, "read_required": True, "suggested_read": {"action": "read", "path": path, "offset": offset}}
     try:
-        result = perform(root, call, repair=repair, reads=reads)
+        result = perform(root, call, repair=repair, reads=reads, preview=preview)
     except FileChanged as exc:
         return write_needs_read(path, str(exc))
     except FileNotFoundError:
@@ -1031,14 +1044,20 @@ def file_tool(root, call, failed_edits, repair=None, *, reads=None):
             reads.pop(key, None)
         raise
     except EditMismatch as exc:
-        failed_edits[key] = (failures + 1, exc.offset)
-        required = failures >= 1
+        preview.misses_since_read += 1
+        preview.read_offset = exc.offset
+        required = preview.misses_since_read >= 2
         hint = " Read this file before editing it again." if required else ""
         return {"error": str(exc) + hint, "read_required": required,
                 "suggested_read": {"action": "read", "path": path, "offset": exc.offset},
                 "source_offset": exc.offset, "source_excerpt": exc.preview, **exc.recovery}
-    if action != "read" or result["text"] or call.get("offset", 0) == 0:
+    if action == "read":
+        if preview is not None and (result["text"] or call.get("offset", 0) == 0):
+            preview.misses_since_read = 0
+    else:
         failed_edits.pop(key, None)
+        if preview is not None:
+            preview.misses_since_read = 0
     if action == "move":
         failed_edits.pop(str(Path(call["to"])), None)
     if reads is not None and action in ("move", "delete"):
@@ -1389,7 +1408,8 @@ def system_message(shell, resumed, root=None, mcp=None, read_only=False):
         text += "\nThis request is read-only. Only list, read, and search are available."
     if resumed:
         text += ("\nA previous session was restored. Its shell jobs ended. Check current files before "
-                 "retrying an interrupted action or relying on an old result.")
+                 "retrying an interrupted action or relying on an old result. Preserve other edits made while the session "
+                 "was closed. Match the smallest unique text needed for the requested change.")
     return {"role": "system", "content": text}
 
 
