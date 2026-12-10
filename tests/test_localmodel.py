@@ -766,6 +766,7 @@ class McpTests(unittest.TestCase):
             cli.command("/shell on")
             cli.command("/mcp connect " + " ".join(self.command))
             server = cli.mcp
+            self.assertEqual(server.action({"action": "mcp_list", "offset": None}), server.action({"action": "mcp_list"}))
             replies = ['{"action":"mcp_list"}', '{"action":"mcp_schema","name":"python_symbols"}',
                        '{"action":"mcp","name":"python_symbols","arguments":{"path":"calc.py"}}',
                        '{"answer":"total is on line 1."}']
@@ -1098,6 +1099,22 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.tool("edit", "words", old="é", new="z")
         self.assertEqual((self.work / "words").read_bytes(), text.encode())
+
+    def test_null_offset_from_model_reads_the_first_page_and_keeps_the_write_guard(self):
+        path = self.work / "focus.py"
+        path.write_text("a" * (app.PAGE + 1))
+        reads = {}
+        def call(action, **fields):
+            return app.file_tool(self.root, {"action": action, "path": path.name, **fields}, {}, reads=reads)
+
+        self.assertEqual(call("read", offset=None), {"text": "a" * app.PAGE, "next_offset": app.PAGE})
+        self.assertTrue(call("write", text="short")["read_required"])
+        self.assertEqual(call("read", offset=app.PAGE)["text"], "a")
+        self.assertTrue(call("write", text="short")["ok"])
+        self.assertEqual(self.tool("list", ".", offset=None), self.tool("list", "."))
+        for invalid in (False, True, -1, "0", 0.0):
+            with self.subTest(offset=invalid), self.assertRaises(ValueError):
+                call("read", offset=invalid)
 
     def test_whole_file_write_requires_contiguous_current_pages(self):
         path = self.work / "words"

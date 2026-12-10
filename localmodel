@@ -907,6 +907,15 @@ def write_needs_read(path, reason, offset=0):
             "read_required": True, "suggested_read": {"action": "read", "path": path, "offset": offset}}
 
 
+def page_offset(call):
+    offset = call.get("offset", 0)
+    if offset is None and call["action"] in ("read", "list", "mcp_list"):
+        return 0
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset must be a nonnegative integer.")
+    return offset
+
+
 def perform(root, call, *, repair=None, reads=None, preview=None):
     action = call["action"]
     if action == "overview":
@@ -914,9 +923,7 @@ def perform(root, call, *, repair=None, reads=None, preview=None):
     path = call.get("path", "." if action in ("list", "search") else "")
     with parent_fd(root, path) as (fd, name):
         key = str(Path(path))
-        offset = call.get("offset", 0)
-        if type(offset) is not int or offset < 0:
-            raise ValueError("offset must be a nonnegative integer.")
+        offset = page_offset(call)
         if action in ("list", "search"):
             directory = os.open(name, DIRECTORY, dir_fd=fd)
             try:
@@ -1055,7 +1062,7 @@ def file_tool(root, call, failed_edits, repair=None, *, reads=None):
                 "suggested_read": {"action": "read", "path": path, "offset": exc.offset},
                 "source_offset": exc.offset, "source_excerpt": exc.preview, **exc.recovery}
     if action == "read":
-        if preview is not None and (result["text"] or call.get("offset", 0) == 0):
+        if preview is not None and (result["text"] or page_offset(call) == 0):
             preview.misses_since_read = 0
     else:
         failed_edits.pop(key, None)
@@ -2818,9 +2825,7 @@ class McpServer:
         if self.stale or call["action"] == "mcp_list":
             self.refresh()
         if call["action"] == "mcp_list":
-            offset = call.get("offset", 0)
-            if type(offset) is not int or offset < 0:
-                raise ValueError("Use a nonnegative integer offset.")
+            offset = page_offset(call)
             names = list(self.tools)[offset:offset + 12]
             return {"tools": names, "next_offset": offset + 12 if offset + 12 < len(self.tools) else None}
         name = call.get("name")
