@@ -241,7 +241,7 @@ after a successful `read`, an empty server reply gets one retry per tool loop. t
 
 each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private jsonl file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. files are grouped by the project's absolute path. they contain plaintext project excerpts and command output. one terminal can write a given session at a time. after a process is killed, resume and enter `/trace` to see the last recorded operations. an unfinished request shows `completion unconfirmed`. resuming does not replay its commands.
 
-before each chat step, including after a tool result, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, it reports compaction and asks the local model to summarize older messages. if the model returns an empty or malformed summary, the launcher keeps excerpts of those messages. the chat continues with those notes, recent messages, and the active request. long individual messages can be excerpted for inference. the full transcript stays on disk. summaries can miss details.
+before each chat step, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, compaction keeps earlier notes and messages verbatim if they fit in 2,400 bytes. larger batches go to the local model for summarization. an empty or malformed summary falls back to excerpts. the chat continues with those notes, recent messages, and the active request. long messages can be excerpted for inference. the full transcript stays on disk. generated summaries can miss details.
 
 ## bash jobs
 

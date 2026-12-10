@@ -1572,7 +1572,7 @@ class LaunchTests(unittest.TestCase):
     def test_sigint_at_compaction_commit_keeps_live_and_resumed_history_in_sync(self):
         with app.session() as memory:
             memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
-            for message in ("first", "second", "keep"):
+            for message in ("first" * 500, "second", "keep"):
                 memory.add("user", message)
             fsync = os.fsync
             def interrupt_after_flush(fd):
@@ -1999,7 +1999,7 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "changed while offline\n")
 
     def test_compact_then_resume_keeps_transcript_and_restores_model(self):
-        self.replies = iter([{"answer": "Checking package paths."}, {"answer": "Remember the cobalt package."}])
+        self.replies = iter([{"answer": "Checking package paths."}])
         self.launch("--model", self.model, prompts=["Trace the cobalt package", "/compact", "/exit"])
         journal, = app.session_paths(app.sessions_dir())
         self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
@@ -2011,7 +2011,7 @@ class LaunchTests(unittest.TestCase):
         self.replies = iter([{"answer": "Continuing."}])
         self.launch("--resume", journal.stem, prompts=["What's next?", "/exit"])
         messages = self.messages[-1]
-        self.assertIn("Remember the cobalt package.", str(messages))
+        self.assertIn("USER\nTrace the cobalt package", next(m["content"] for m in messages if "Working notes" in m["content"]))
         self.assertIn("previous session was restored", messages[0]["content"].lower())
         self.assertIn("no shell tool", messages[0]["content"])
         self.assertEqual(messages[-1]["content"], "What's next?")
@@ -2088,7 +2088,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_compatible_server_tools_compaction_and_session_restore(self):
         calls = []
-        replies = iter(['{"action":"list","path":"."}', '{"answer":"done"}', '{"answer":"notes"}', '{"answer":"again"}'])
+        replies = iter(['{"action":"list","path":"."}', '{"answer":"done"}', '{"answer":"again"}'])
         def server(endpoint, payload=None, *, base):
             self.assertEqual(base, app.BACKENDS["lmstudio"])
             if endpoint == "models":
