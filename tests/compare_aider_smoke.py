@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -31,8 +32,30 @@ def check_worker_timeout():
         assert record["outcome"] == "failed: timed out" and record["events"][0]["action"] == "read"
 
 
+def check_worker_kill():
+    app = bench["app"]
+    def abrupt_exit(*args, trace, **kwargs):
+        trace.append({"event": "repair region", "symbol": "parse"})
+        os._exit(42)
+
+    with tempfile.TemporaryDirectory() as temp:
+        trace = Path(temp) / "trace.json"
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with patch.object(app, "run_turn", abrupt_exit), patch("sys.stdin", io.StringIO("repair focus.py")):
+                    bench["local_worker"]("test", trace, 100)
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 42
+        record = json.loads(trace.read_text())
+        assert record["partial"] and record["events"] == [{"event": "repair region", "symbol": "parse"}]
+
+
 def main(aider):
     check_worker_timeout()
+    check_worker_kill()
     issue = bench["ISSUES"][0]
     _, baseline, _ = bench["inputs"](issue)
     old = bench["focus"](baseline, issue.symbols).rstrip()
@@ -67,7 +90,12 @@ def main(aider):
                 answer = '{"answer":"ready"}'
             else:
                 requests.append(payload)
-                if payload.get("format") == "json":
+                system = payload["messages"][0]["content"]
+                if "Return only the complete corrected Python function" in system:
+                    answer = 'def excerpt(text, limit):\n    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")'
+                elif "The editor supplies the outer" in system:
+                    answer = '{"edits":[]}'
+                elif payload.get("format") == "json":
                     messages = payload["messages"]
                     prompt = messages[-1]["content"]
                     action = {"answer": "Finished."}
@@ -111,6 +139,12 @@ def main(aider):
                 if result.returncode or not entry["passed"] or entry["tool"] != tool:
                     log = folder / (issue.name + "-" + tool) / "agent.log"
                     raise RuntimeError(f"{tool} failed: {entry}\n{log.read_text()[-4000:]}")
+                saved = folder / (issue.name + "-" + tool) / "focus.py"
+                before = saved.read_bytes()
+                request_count = len(requests)
+                subprocess.run([sys.executable, str(bench["SCRIPT"]), "--case", issue.name,
+                                "--regrade", str(saved)], check=True)
+                assert saved.read_bytes() == before and len(requests) == request_count
                 calls = requests[start:]
                 assert calls and all(p["model"] == model and p["options"]["num_ctx"] == 8192
                                      and p["options"]["temperature"] == 0 and p["options"]["num_predict"] == 2048
@@ -149,6 +183,10 @@ def main(aider):
             text = text.replace("if len(raw) <= limit:", "if len(raw) <= limit - len(marker):", 1)
             original = text.replace("\n", "\r\n").encode()
             saved.write_bytes(original)
+            result = subprocess.run([sys.executable, str(bench["SCRIPT"]), "--case", budget.name,
+                                     "--regrade", str(saved)], capture_output=True, text=True)
+            assert result.returncode == 1 and saved.read_bytes() == original
+            assert all(mark in result.stdout for mark in ("Public example: FAIL", "UnboundLocalError", "Private tests: FAIL"))
             replay = Path(temp) / "replay"
             start = len(revision_prompts)
             subprocess.run([sys.executable, str(bench["SCRIPT"]), "--feedback-pairs", "1", "--replay-draft", str(saved),
@@ -165,6 +203,25 @@ def main(aider):
             assert bench["PUBLIC_EXAMPLE"] not in control and bench["PUBLIC_EXAMPLE"] in feedback
             assert all(name.split(".")[-1] not in control + feedback for name in budget.tests)
             print("Replay checked the saved patch, preserved its bytes and isolated its new runtime failure.")
+            checked = Path(temp) / "checked"
+            start = len(requests)
+            result = subprocess.run([sys.executable, str(bench["SCRIPT"]), "--checked-repair", str(saved),
+                                     "--output", str(checked)])
+            entry, = json.loads((checked / "report.json").read_text())["trials"]
+            assert result.returncode == 1 and entry["public_passed"] and not entry["passed"], entry
+            assert entry["outcome"] == "verified" and saved.read_bytes() == original
+            trace = json.loads((checked / "checked-repair" / "agent-trace.json").read_text())
+            assert [e["passed"] for e in trace["events"] if e.get("event") == "repair check"] == [False, True]
+            assert all(name.split(".")[-1] not in str(requests[start:]) for name in budget.tests)
+            print("Checked repair verified the public example and reported the independent private failure.")
+            paired_check = Path(temp) / "paired-check"
+            subprocess.run([sys.executable, str(bench["SCRIPT"]), "--check-feedback", "--feedback-pairs", "1",
+                            "--replay-draft", str(saved), "--output", str(paired_check)], check=True)
+            report = json.loads((paired_check / "report.json").read_text())
+            control, feedback = report["trials"]
+            assert report["checked_feedback"] and control["condition"] == "control" and not control["public_passed"]
+            assert feedback["outcome"] == "verified" and feedback["public_passed"] and not feedback["passed"]
+            assert control["initial_sha256"] == feedback["initial_sha256"] == seed["sha256"]
         finally:
             server.shutdown()
             thread.join()

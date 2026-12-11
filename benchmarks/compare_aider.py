@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare file editing on five historical localmodel regressions using one Ollama model."""
+"""Compare file editing on historical localmodel regressions using one Ollama model."""
 
 import argparse
 import ast
@@ -7,6 +7,7 @@ import difflib
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -70,6 +71,12 @@ ISSUES = (
           "A model can spend all 24 turns returning prose. Accept a JSON object inside a Markdown JSON fence. "
           "After three consecutive malformed replies raise a descriptive LauncherError mentioning three, "
           "leave a short reply_excerpt in the trace, and reset the counter on a valid action."),
+    Issue("resume-operations", "e601e3c4a6eeafd1bfe6a97fd92d21799c14e85d", ("session",),
+          ("LaunchTests.test_resume_delivers_completed_move_mkdir_and_delete_results_once",
+           "LaunchTests.test_resume_does_not_report_failed_or_unconfirmed_edits_as_saved"),
+          "A process can exit after recording a completed move, mkdir or delete but before delivering the "
+          "tool result to chat. On resume, extend the existing receipt to cover those operations. Include "
+          "both paths for a move. Deliver it once, skip failed or incomplete operations and never repeat the edit."),
 )
 
 # Use the same reconstructed launcher as the private grader, including its module globals.
@@ -81,9 +88,31 @@ assert actual == "", f"expected an empty string, got {actual!r}"
 print("PASS")
 '''
 
+RESUME_EXAMPLE = '''import os
+from runpy import run_path
 
-def public_example(source):
-    with app.bench_workspace({"localmodel": source, "public_example.py": PUBLIC_EXAMPLE}) as root:
+app = run_path("localmodel")
+session = app["session"]
+with session() as chat:
+    chat.record({"kind": "start", "workspace": os.getcwd(), "model": "example", "version": 1})
+    folder = "build-cache"
+    os.mkdir(folder)
+    step = app["tool_event"]({"action": "mkdir", "path": folder}, {"ok": True})
+    chat.record({"kind": "trace", "partial": "step", "request": "create the cache",
+                 "events": [step], "outcome": "completion unconfirmed", "usage": {}})
+    session_id = chat.journal_path.stem
+# The directory exists and the operation was recorded, but chat never received the tool result.
+with session(session_id) as resumed:
+    notes = [m["content"] for m in resumed.messages if m["role"] == "user"]
+    assert any(folder in note for note in notes), f"recorded {step!r}; messages on resume: {notes!r}"
+print("PASS")
+'''
+
+PUBLIC_EXAMPLES = {"context-budget": PUBLIC_EXAMPLE, "resume-operations": RESUME_EXAMPLE}
+
+
+def public_example(source, issue):
+    with app.bench_workspace({"localmodel": source, "public_example.py": PUBLIC_EXAMPLES[issue.name]}) as root:
         with closing(app.ShellSession(root)) as shell:
             result = shell.action({"action": "shell", "command": "/usr/bin/python3 -I -B public_example.py"}, wait=5)
     if result["state"] == "running":
@@ -101,9 +130,14 @@ def definitions(source):
     return {node.name: node for node in ast.parse(source).body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
 
 
+def source_lines(source):
+    # AST line numbers count CR, LF and CRLF, including inside multiline strings.
+    return list(io.StringIO(source, newline=""))
+
+
 def block(source, node):
     start = min([node.lineno] + [dec.lineno for dec in node.decorator_list])
-    return "".join(source.splitlines(keepends=True)[start - 1:node.end_lineno])
+    return "".join(source_lines(source)[start - 1:node.end_lineno])
 
 
 def focus(source, symbols):
@@ -124,12 +158,15 @@ def apply_edit(baseline, submitted, symbols):
     if not all(isinstance(n, permitted) for n in tree.body):
         raise ValueError("Only imports and the supplied top-level definitions are supported.")
     imports = [ast.get_source_segment(submitted, n) for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
-    lines = baseline.splitlines(keepends=True)
+    lines = source_lines(baseline)
+    original_imports = {row.rstrip("\r\n") for row in lines}
     for name in sorted(symbols, key=lambda s: original[s].lineno, reverse=True):
         node = original[name]
         start = min([node.lineno] + [d.lineno for d in node.decorator_list])
-        lines[start - 1:node.end_lineno] = [block(submitted, edited[name]).rstrip() + "\n"]
-    new_imports = [line for line in imports if line not in baseline.splitlines()]
+        last = lines[node.end_lineno - 1]
+        ending = last[len(last.rstrip("\r\n")):]
+        lines[start - 1:node.end_lineno] = [block(submitted, edited[name]).rstrip("\r\n") + ending]
+    new_imports = [line for line in imports if line not in original_imports]
     import_line = next(n.lineno for n in ast.parse(baseline).body if isinstance(n, (ast.Import, ast.ImportFrom)))
     lines[import_line - 1:import_line - 1] = [line + "\n" for line in new_imports]
     return "".join(lines)
@@ -147,29 +184,52 @@ def grade(source, tests, names):
         finally:
             shell.close()
     output = result.get("output", "")
+    if result["state"] == "running":
+        return "timeout", output + "\nPrivate tests exceeded 20 seconds.\n"
     passed = (result.get("exit_code") == 0 and output.rstrip().endswith("\nOK")
               and re.search(r"(?m)^Ran " + str(len(names)) + r" tests? in ", output) is not None)
-    return bool(passed), output
+    return ("pass" if passed else "fail"), output
 
 
-def local_worker(model, trace_path, timeout):
+def local_worker(model, trace_path, timeout, *, checked_issue=None):
     # This process serves a single trial. Its parent enforces the total wall-clock limit.
     app.api = partial(app.api, timeout=timeout)
     root = os.open(".", app.DIRECTORY)
     try:
-        trace, usage = [], Counter()
+        usage = Counter()
+        def save_progress(_event=None):
+            app.save_text(trace_path, json.dumps({"outcome": "completion unconfirmed", "partial": True,
+                                                  "events": trace, "usage": usage}) + "\n")
+        trace = app.TraceEvents(save_progress)
+        save_progress()
         try:
-            answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), sys.stdin.read(),
-                                  trace=trace, usage=usage, repair_file="focus.py")
-            outcome = "answered" if answer is not None else "turn limit"
-            if trace and trace[-1].get("event") == "repair unchanged":
-                outcome = "unchanged"
+            prompt = sys.stdin.read()
+            if checked_issue:
+                issue = next(i for i in ISSUES if i.name == checked_issue)
+                original = git("show", issue.fix + "^:localmodel")
+                def check():
+                    draft = app.bench_read(root, "focus.py")
+                    try:
+                        submitted = apply_edit(original, draft, issue.symbols)
+                    except (ValueError, SyntaxError, RecursionError) as exc:
+                        return False, f"Cannot reconstruct the public example: {exc}"
+                    return public_example(submitted, issue)
+                outcome = app.checked_repair("ollama:" + model, root, app.Conversation(), "focus.py",
+                                             prompt, check, trace, usage, check_source=PUBLIC_EXAMPLES[issue.name])
+            else:
+                answer = app.run_turn("ollama:" + model, root, None, app.Conversation(), prompt,
+                                      trace=trace, usage=usage, repair_file="focus.py")
+                outcome = app.turn_outcome(answer, trace)
+        except app.RepairConflict as exc:
+            trace.append({"event": "repair conflict", "path": "focus.py", "reason": str(exc)})
+            outcome = exc.outcome
         except (app.LauncherError, OSError) as exc:
             outcome = f"failed: {exc}"
         record = json.dumps({"outcome": outcome, "events": trace, "usage": usage})
         app.save_text(trace_path, record + "\n")
         print(record)
-        return 0 if outcome in ("answered", "unchanged") else 1
+        return 0 if outcome in ("answered", "unchanged", "completion unconfirmed",
+                                "verified", "unverified", "check already passed") else 1
     finally:
         os.close(root)
 
@@ -200,20 +260,52 @@ def inputs(issue):
     return parent, baseline, tests
 
 
+def read_candidate(path):
+    root = os.open(path.parent, app.DIRECTORY)
+    try:
+        return app.bench_read(root, path.name)
+    finally:
+        os.close(root)
+
+
+def regrade(issue, path):
+    _, baseline, tests = inputs(issue)
+    draft = read_candidate(path)
+    print(f"{issue.name} | sha256 {hashlib.sha256(draft.encode()).hexdigest()}", flush=True)
+    try:
+        submitted = apply_edit(baseline, draft, issue.symbols)
+    except (ValueError, SyntaxError, RecursionError) as exc:
+        print(f"Reconstruction failed: {app.terminal_text(str(exc))}")
+        return False
+    public_passed = True
+    if issue.name in PUBLIC_EXAMPLES:
+        public_passed, log = public_example(submitted, issue)
+        print(f"Public example: {'PASS' if public_passed else 'FAIL'}\n{app.terminal_text(log)}", flush=True)
+    status, log = grade(submitted, tests, issue.tests)
+    print(f"Private tests: {status.upper()}\n{app.terminal_text(log)}", flush=True)
+    return public_passed and status == "pass"
+
+
 def verify(issues):
     for issue in issues:
         _, baseline, tests = inputs(issue)
-        passed, before = grade(baseline, tests, issue.tests)
-        if passed or "FAIL: " + issue.tests[0].split(".")[-1] not in before:
+        status, before = grade(baseline, tests, issue.tests)
+        if status != "fail" or "FAIL: " + issue.tests[0].split(".")[-1] not in before:
             raise RuntimeError(f"{issue.name}: baseline did not reproduce the expected failing assertion\n{before}")
         reference = focus(git("show", issue.fix + ":localmodel"), issue.symbols)
-        passed, after = grade(apply_edit(baseline, reference, issue.symbols), tests, issue.tests)
-        if not passed:
+        fixed = apply_edit(baseline, reference, issue.symbols)
+        status, after = grade(fixed, tests, issue.tests)
+        if status != "pass":
             raise RuntimeError(f"{issue.name}: reference repair failed\n{after}")
+        if issue.name in PUBLIC_EXAMPLES:
+            before_ok, before_log = public_example(baseline, issue)
+            after_ok, after_log = public_example(fixed, issue)
+            if before_ok or "AssertionError" not in before_log or not after_ok:
+                raise RuntimeError(f"{issue.name}: invalid public control\n{before_log}\n{after_log}")
         print(f"{issue.name}: baseline fails, reference passes", flush=True)
 
 
-def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initial, revision=""):
+def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initial, revision="", *, checked=False):
     result_dir.mkdir()
     prompt = (issue.request + " Read and edit focus.py. It contains the editable definitions from a larger Python "
               "module. Preserve their names. You may add imports and nested helpers. Existing module globals and "
@@ -230,7 +322,16 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
                "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
                "OLLAMA_API_BASE": "http://" + app.HOST, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
         if tool == "localmodel":
-            command = [sys.executable, str(SCRIPT), "--local-worker", model, str(trace_path.resolve()), str(timeout)]
+            mode = "--checked-worker" if checked else "--local-worker"
+            command = [sys.executable, str(SCRIPT), mode, model, str(trace_path.resolve()), str(timeout)]
+            if checked:
+                # Keep a per-user Bubblewrap executable discoverable in the worker's clean home.
+                binary = Path(app.sandbox_prefix()[0])
+                if binary.is_relative_to(Path.home()):
+                    worker_binary = home / binary.relative_to(Path.home())
+                    worker_binary.parent.mkdir(parents=True, exist_ok=True)
+                    worker_binary.symlink_to(binary)
+                command.append(issue.name)
         else:
             aid_model = "ollama_chat/" + model
             settings = area / "settings.json"
@@ -245,28 +346,35 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
         result.update(tool=tool, issue=issue.name, interventions=0, changed=None)
         if tool == "localmodel" and trace_path.exists():
             worker = json.loads(trace_path.read_text())
-            result["outcome"] = worker["outcome"]
+            result["trace_complete"] = not worker.get("partial", False)
+            if worker.get("partial"):
+                result["outcome"] = "timed out" if result["agent_status"] == "timeout" else "interrupted"
+            else:
+                result["outcome"] = worker["outcome"]
+            result["checks_run"] = sum(e.get("event") == "repair check" for e in worker["events"])
+            result["scoped_source"] = any(e.get("event") == "repair region" for e in worker["events"])
             result["numbered_source"] = any(e.get("event") == "numbered source" for e in worker["events"])
             result["submitted_ranges"] = sum(e.get("ranges", 0) for e in worker["events"] if e.get("action") == "submit")
             reads = [e for e in worker["events"] if e.get("action") == "read" and e.get("path") in ("focus.py", "./focus.py") and "error" not in e]
             result["model_read_target"] = any("reason" not in e for e in reads)
             result["recovery_read"] = any(e.get("reason") == "repair target unchanged" for e in reads)
-        root = os.open(project, app.DIRECTORY)
-        draft = None
         try:
-            draft = app.bench_read(root, "focus.py")
-            result["changed"] = draft != initial
+            draft = read_candidate(project / "focus.py")
+        except (ValueError, OSError) as exc:
+            result.update(passed=False, private_status="ungraded", grading_error=str(exc))
+            return result, None, None
+        (result_dir / "focus.py").write_bytes(draft.encode("utf-8"))
+        result["changed"] = draft != initial
+        try:
             submitted = apply_edit(baseline, draft, issue.symbols)
-        except (ValueError, SyntaxError, OSError, RecursionError) as exc:
-            result.update(passed=False, grading_error=str(exc))
+        except (ValueError, SyntaxError, RecursionError) as exc:
+            result.update(passed=False, private_status="ungraded", grading_error=str(exc))
             return result, draft, None
-        finally:
-            os.close(root)
-    patch = difflib.unified_diff(baseline.splitlines(True), submitted.splitlines(True), "a/localmodel", "b/localmodel")
+    patch = difflib.unified_diff(source_lines(baseline), source_lines(submitted), "a/localmodel", "b/localmodel")
     (result_dir / "candidate.patch").write_text("".join(patch))
-    passed, output = grade(submitted, tests, issue.tests)
+    status, output = grade(submitted, tests, issue.tests)
     (result_dir / "tests.log").write_text(output)
-    result["passed"] = passed
+    result.update(passed=status == "pass", private_status=status)
     return result, draft, submitted
 
 
@@ -279,20 +387,21 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         record = next((m for m in app.api("tags")["models"] if app.same_model(m, model)), {})
         if record.get("digest") != report["digest"]:
             raise RuntimeError("Model digest changed during comparison.")
-        entry, draft, submitted = trial(issue, source, tests, tool, model, aider, output / folder, timeout, initial, revision)
+        checked = condition == "feedback" and report.get("checked_feedback", False)
+        entry, draft, submitted = trial(issue, source, tests, tool, model, aider, output / folder, timeout,
+                                        initial, revision, checked=checked)
         entry.update(base_commit=parent, reference_commit=issue.fix)
         if pair is not None:
             entry.update(pair=pair, condition=condition, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
                          public_passed=None)
-            if draft is not None:
-                (output / folder / "focus.py").write_text(draft, encoding="utf-8")
             if submitted is not None:
-                entry["public_passed"], feedback = public_example(submitted)
+                entry["public_passed"], feedback = public_example(submitted, issue)
                 (output / folder / "public.log").write_text(feedback + "\n", encoding="utf-8")
         status = entry["agent_status"]
-        if status != "completed" and entry.get("outcome"):
+        if entry.get("outcome") and entry["outcome"] != "answered":
             status += f" ({app.terminal_text(entry['outcome'])})"
-        print(f"  tests {'PASS' if entry['passed'] else 'FAIL'} | {entry['seconds']}s | {status}", flush=True)
+        edit = {True: "changed", False: "unchanged", None: "unavailable"}[entry["changed"]]
+        print(f"  {status} | file {edit} | private tests {entry['private_status'].upper()} | {entry['seconds']}s", flush=True)
         if entry.get("grading_error"):
             print(f"  grading error: {app.terminal_text(entry['grading_error'])}", flush=True)
         report["trials"].append(entry)
@@ -308,16 +417,17 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         folder = output / "replay-draft"
         folder.mkdir()
         (folder / "focus.py").write_bytes(draft.encode("utf-8"))
-        passed, private_log = grade(submitted, tests, issue.tests)
-        public_passed, observation = public_example(submitted)
+        private_status, private_log = grade(submitted, tests, issue.tests)
+        public_passed, observation = public_example(submitted, issue)
         (folder / "tests.log").write_text(private_log, encoding="utf-8")
         observation += "\n"
         (folder / "public.log").write_text(observation, encoding="utf-8")
-        report["replay_draft"] = {"sha256": hashlib.sha256(draft.encode()).hexdigest(), "passed": passed,
+        report["replay_draft"] = {"sha256": hashlib.sha256(draft.encode()).hexdigest(), "passed": private_status == "pass",
+                                  "private_status": private_status,
                                   "public_passed": public_passed, "base_commit": parent, "reference_commit": issue.fix}
         app.save_text(output / "report.json", json.dumps(report, indent=2) + "\n")
         print(f"Replaying one saved draft across {len(pair_numbers)} pair(s). "
-              f"Public example: {'PASS' if public_passed else 'FAIL'}. Private tests: {'PASS' if passed else 'FAIL'}.",
+              f"Public example: {'PASS' if public_passed else 'FAIL'}. Private tests: {private_status.upper()}.",
               flush=True)
     for pair in pair_numbers:
         prefix = f"{issue.name}-{tool}-{pair:02d}-"
@@ -328,11 +438,11 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
                 print(f"  Pair {pair} incomplete: the draft did not finish or could not be graded.", flush=True)
                 continue
             observation = (output / draft_dir / "public.log").read_text(encoding="utf-8")
-        feedback = ("\nThis public example was run on your starting draft:\n" + PUBLIC_EXAMPLE
+        feedback = ("\nThis public example was run on your starting draft:\n" + PUBLIC_EXAMPLES[issue.name]
                     + "\nObserved result (program output):\n" + observation)
         for condition in (("control", "feedback") if pair % 2 else ("feedback", "control")):
             attempt(prefix + condition, draft, pair=pair, condition=condition,
-                    revision=(feedback if condition == "feedback" else "") + review)
+                    revision=(feedback if condition == "feedback" and not report.get("checked_feedback") else "") + review)
 
 
 def paired_summary(entries, pair_numbers, score="passed"):
@@ -352,28 +462,48 @@ def paired_summary(entries, pair_numbers, score="passed"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true", help="Verify the broken and fixed controls, without inference.")
+    parser.add_argument("--regrade", type=Path, metavar="FILE",
+                        help="Grade a saved focus.py against --case without starting a model.")
     parser.add_argument("--model", default="qwen2.5-coder:7b", help="Native Ollama tag shared by both tools.")
     parser.add_argument("--aider", default="aider", help="Path to the Aider executable.")
     parser.add_argument("--tool", choices=("localmodel", "aider"), help="Run only this client (default: both).")
     parser.add_argument("--case", choices=[issue.name for issue in ISSUES], help="Run one issue.")
     parser.add_argument("--feedback-pairs", type=int, metavar="N",
-                        help="Compare N matched context-budget revisions with and without public test feedback (default client: localmodel).")
+                        help="Compare N matched revisions with and without a public example (default case: context-budget).")
     parser.add_argument("--pair-start", type=int, metavar="N", help="First pair number when distributing a feedback experiment.")
     parser.add_argument("--replay-draft", type=Path, metavar="FILE",
                         help="Start all feedback pairs from the same saved focus.py and rerun its public example.")
+    parser.add_argument("--check-feedback", action="store_true",
+                        help="Use a live public check on the feedback arm; keep the draft and control unchanged.")
+    parser.add_argument("--checked-repair", type=Path, metavar="FILE",
+                        help="Run a checked localmodel repair on a saved candidate, then grade privately.")
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock seconds allowed per agent trial.")
     parser.add_argument("--allow-cpu", action="store_true", help="Also accept a loaded Ollama model with zero GPU allocation.")
     parser.add_argument("--output", type=Path, help="Create a new directory for logs, patches, and report.json.")
     args = parser.parse_args()
+    if args.regrade is not None:
+        if (not args.case or args.verify or args.feedback_pairs is not None or args.pair_start is not None
+                or args.checked_repair or args.replay_draft or args.check_feedback or args.tool or args.output):
+            parser.error("--regrade requires one --case and runs independently of inference and --verify.")
+        issue = next(i for i in ISSUES if i.name == args.case)
+        sys.exit(0 if regrade(issue, args.regrade) else 1)
+    if args.check_feedback and (not args.feedback_pairs or args.tool not in (None, "localmodel")):
+        parser.error("--check-feedback requires --feedback-pairs with localmodel.")
+    if args.checked_repair is not None:
+        if (args.feedback_pairs is not None or args.replay_draft is not None or args.verify
+                or args.tool not in (None, "localmodel") or (args.case and args.case not in PUBLIC_EXAMPLES)):
+            parser.error("--checked-repair requires localmodel and a case with a public example.")
+        args.case = args.case or "context-budget"
+        args.tool = "localmodel"
     if args.replay_draft is not None and args.feedback_pairs is None:
         parser.error("--replay-draft needs --feedback-pairs.")
     if args.pair_start is not None and (args.pair_start < 1 or args.feedback_pairs is None):
         parser.error("--pair-start needs a positive number and --feedback-pairs.")
     pair_numbers = None
     if args.feedback_pairs is not None:
-        if args.feedback_pairs < 1 or args.case not in (None, "context-budget") or args.verify:
-            parser.error("--feedback-pairs needs a positive count and the context-budget case in inference mode.")
-        args.case = "context-budget"
+        if args.feedback_pairs < 1 or (args.case and args.case not in PUBLIC_EXAMPLES) or args.verify:
+            parser.error("--feedback-pairs needs a positive count and a case with a public example in inference mode.")
+        args.case = args.case or "context-budget"
         args.tool = args.tool or "localmodel"
         first = args.pair_start or 1
         pair_numbers = range(first, first + args.feedback_pairs)
@@ -402,16 +532,13 @@ def main():
     replay = None
     for issue in issues:
         _, baseline, _ = inputs(issue)
-        if args.replay_draft is not None:
+        candidate_path = args.replay_draft or args.checked_repair
+        if candidate_path is not None:
             try:
-                root = os.open(args.replay_draft.parent, app.DIRECTORY)
-                try:
-                    draft = app.bench_read(root, args.replay_draft.name)
-                finally:
-                    os.close(root)
+                draft = read_candidate(candidate_path)
                 replay = draft, apply_edit(baseline, draft, issue.symbols)
             except (OSError, ValueError, SyntaxError, RecursionError) as exc:
-                parser.error(f"Cannot replay {args.replay_draft}: {exc}")
+                parser.error(f"Cannot replay {candidate_path}: {exc}")
     with app.bench_workspace({}) as root:
         app.ShellSession(root).close()
     aid_version = subprocess.check_output([aider, "--version"], text=True).strip() if aider else None
@@ -426,11 +553,33 @@ def main():
     output.mkdir(parents=True)
     report_file = output / "report.json"
     if args.feedback_pairs:
+        report["checked_feedback"] = args.check_feedback
         report["feedback_pairs"] = args.feedback_pairs
         report["pair_start"] = pair_numbers.start
-        (output / "public_example.py").write_text(PUBLIC_EXAMPLE, encoding="utf-8")
+        (output / "public_example.py").write_text(PUBLIC_EXAMPLES[args.case], encoding="utf-8")
     app.save_text(report_file, json.dumps(report, indent=2) + "\n")
     print(f"Results: {output.resolve()}", flush=True)
+    if args.checked_repair is not None:
+        issue, = issues
+        parent, source, tests = inputs(issue)
+        initial, _ = replay
+        folder = output / "checked-repair"
+        entry, _, submitted = trial(issue, source, tests, "localmodel", model, None, folder,
+                                        args.timeout, initial, checked=True)
+        entry.update(base_commit=parent, reference_commit=issue.fix, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
+                     public_passed=None)
+        if submitted is not None:
+            entry["public_passed"], log = public_example(submitted, issue)
+            (folder / "public.log").write_text(log + "\n")
+        report["trials"].append(entry)
+        app.save_text(report_file, json.dumps(report, indent=2) + "\n")
+        print(f"Checked repair: {entry.get('outcome', entry['agent_status'])} | "
+              f"public={entry['public_passed']} | private={entry['private_status']}")
+        if entry.get("outcome") == "check already passed":
+            raise RuntimeError(f"The public example already passed on the starting file. See {report_file} for private grading.")
+        if entry.get("outcome") != "verified" or not entry["public_passed"] or not entry["passed"]:
+            raise RuntimeError(f"Checked repair did not pass all grading. See {report_file}.")
+        return
     for index, issue in enumerate(issues):
         for tool in (reversed(clients) if index % 2 else clients):
             compare_case(issue, tool, model, aider, output, args.timeout, pair_numbers, report, replay)
@@ -470,6 +619,8 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 5 and sys.argv[1] == "--local-worker":
             sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4])))
+        if len(sys.argv) == 6 and sys.argv[1] == "--checked-worker" and sys.argv[5] in PUBLIC_EXAMPLES:
+            sys.exit(local_worker(sys.argv[2], Path(sys.argv[3]), int(sys.argv[4]), checked_issue=sys.argv[5]))
         main()
     except (app.LauncherError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"compare_aider: {exc}")

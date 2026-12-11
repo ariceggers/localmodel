@@ -1,6 +1,6 @@
 # localmodel
 
-a linux terminal coding harness for local models. launch it in a project directory to inspect files, edit code, and optionally run isolated bash jobs. use the managed ollama backend or connect an existing openai-compatible model server.
+a linux terminal coding harness for local models. open it in a project to inspect code, edit files, run the project's tests in isolated bash, and review the diff. sessions resume from disk. use managed ollama or connect an existing openai-compatible model server.
 
 ## requirements
 
@@ -14,13 +14,26 @@ a linux terminal coding harness for local models. launch it in a project directo
 | change review | git 2.31+ and a git working tree. model-based review also needs a working inference backend. |
 | optional mcp tools | the shell dependencies above and an installed stdio server that can run inside the project sandbox. |
 
+ci runs the file, session, and shell isolation tests on ubuntu 24.04 and in debian 12 and fedora 43 userspaces on hosted linux kernels. gpu offload is checked on the machine running the model.
+
 ## install
 
-on ubuntu 24.04, including ubuntu inside wsl2, run the following in the linux terminal. for nvidia on wsl2, install the gpu driver on windows first. on native linux, install the driver for your distribution. check nvidia visibility from linux with `nvidia-smi`. [wsl gpu setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl)
+install the prerequisites for your distribution. for nvidia on wsl2, install the gpu driver on windows first. on native linux, use the driver for your distribution. check gpu visibility with `nvidia-smi`. [wsl gpu setup](https://learn.microsoft.com/en-us/windows/ai/directml/gpu-cuda-in-wsl)
 
 ```bash
+# debian or ubuntu
 sudo apt update
 sudo apt install python3 git ca-certificates
+```
+
+```bash
+# fedora
+sudo dnf install python3 git ca-certificates tar zstd
+```
+
+install the launcher from a clone.
+
+```bash
 git clone https://github.com/ariceggers/localmodel.git
 cd localmodel
 ./localmodel update
@@ -49,9 +62,10 @@ open a terminal in the project you want to work on and run `localmodel`. a promp
 | `/models`, `/model id`, `/test` | list available models, select one, or rerun its readiness check. |
 | `/sessions`, `/resume [id]` | list and restore project sessions. |
 | `/diff`, `/review [focus]` | show local git changes or ask the model for a read-only review. |
+| `/repair --check "command" file request` | run a bash check before editing and after each saved candidate. |
 | `/repair file request` | repair an existing file and verify that its contents changed. quote paths containing spaces. |
 | `/mcp`, `/mcp connect program [arg ...]`, `/mcp off` | inspect, connect, or disconnect a local tools server. |
-| `/shell on`, `/shell off` | start isolated bash or stop its jobs and disable it. |
+| `/shell ask`, `/shell on`, `/shell off` | approve each model bash command, allow commands for the session, or stop jobs and disable bash. |
 | `/bench [runs] [report]` | benchmark the selected model in disposable projects. |
 | `/version`, `/update [version]` | print the launcher version or install a release. restart after updating. |
 | `/help`, `/exit` | list commands or leave the launcher. |
@@ -73,6 +87,8 @@ the cli also accepts `-m/--model`, `--test-only`, `--shell`, `--sessions`, `--re
 | `/backend ollama` | native ollama api |
 
 after switching, type `/models` and copy the exact server model id into `/model id`. with a single advertised model, an ordinary request selects it automatically. set `LOCALMODEL_API_KEY` in your terminal if your compatible server requires a bearer token. the selected endpoint receives the conversation, file excerpts, and tool results. a resumed session restores its recorded backend and model.
+
+both backends wait up to 300 seconds for a model response by default. for slow cpu inference, start with `LOCALMODEL_CHAT_TIMEOUT=900 localmodel` to allow 15 minutes per model request.
 
 ## storage
 
@@ -99,75 +115,33 @@ for an older launcher that does not recognize `update`, run `git pull --ff-only 
 
 the updater checks the release asset's sha-256 and atomically replaces `~/.local/bin/localmodel`. when the contents change, it saves the previous copy as `~/.local/bin/localmodel.bak`, including any prompt edits. compare the two with `diff -u ~/.local/bin/localmodel.bak ~/.local/bin/localmodel`. models, configuration, and sessions live separately. restart the launcher to use the installed version. [releases](https://github.com/ariceggers/localmodel/releases) · [changelog](./CHANGELOG.md)
 
-## benchmark models
-
-`localmodel bench` runs three tasks in disposable projects with isolated bash. it requires the same bubblewrap setup as `--shell`. by default it uses the saved model and runs each task three times. repeat `-m` to compare models and use `--output` to save a json report. benchmark selections do not change your chat default.
-
-```bash
-localmodel bench --runs 1 --output bench.json
-localmodel bench -m bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M \
-  -m bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M --output comparison.json
-```
-
-the first two tasks trace a cli call and diagnose an invalid configuration. their graders check a requested final line against the fixture and verify the original files. to pass the repair task, the submitted implementation must pass the original unit test and the held-out cases in separate clean sandboxes. reports with `grader_version: 2` apply both checks. each model gets the same fixture for a given repetition, a fresh conversation per task, and temperature zero. ollama uses an 8,192-token context. set the matching context length yourself on compatible servers.
-
-the report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when the selected server supplies them. timing excludes model preparation and grading. results are checkpointed after each trial. a model setup or service error marks the comparison incomplete and exits nonzero. a completed benchmark can have failing tasks.
-
-on multi-gpu hosts, ollama chooses model placement. the report lists the nvidia devices visible to `nvidia-smi` and separately records the model's aggregate `size_vram` in bytes from ollama. a listed card may be idle. the benchmark also works when the nvidia inventory is unavailable. [ollama multi-gpu scheduling](https://docs.ollama.com/faq#how-does-ollama-load-models-on-multiple-gpus)
-
-### compare localmodel and aider on one gpu
-
-from a **full git clone** of this repository, run the following in your linux terminal. the comparison uses the same ollama model for both clients. on ubuntu, install git, python venv, and bubblewrap first.
-
-```bash
-sudo apt-get install -y git python3-venv bubblewrap
-python3 -m venv "$HOME/.local/share/localmodel/aider-venv"
-"$HOME/.local/share/localmodel/aider-venv/bin/python" -m pip install 'aider-chat==0.86.0'
-python3 benchmarks/compare_aider.py --verify
-python3 benchmarks/compare_aider.py --aider "$HOME/.local/share/localmodel/aider-venv/bin/aider"
-```
-
-the default model is `qwen2.5-coder:7b`. the runner starts or reuses local ollama, downloads missing weights, checks gpu allocation, and runs ten unattended trials. use `--model name:tag` for another ollama tag (including `hf.co/owner/repo:quant`) or `--case search-lines` for two trials. both clients request 8,192 context tokens, temperature zero, and up to 2,048 output tokens per response. each gets five minutes per trial by default. supply `--timeout seconds` to change it.
-
-the five cases cover search line numbering, utf-8 context budgets, the repair grader, git ignore rules, and malformed model replies. to fit small context windows, both clients receive the same editable definitions extracted from the historical launcher and the same issue text. the localmodel trial uses its file-tool loop. aider uses diff edits with automatic lint, tests, and shell suggestions disabled. neither receives the regression tests. the grader reinserts edits in the starting launcher and runs two original tests in a fresh bubblewrap sandbox. `--verify` checks that every baseline reproduces its defect and every reference edit passes. this measures focused repairs with file locations supplied.
-
-to rerun a single localmodel trial after changing the harness, use the same model tag as the earlier report. this command only requires localmodel's benchmark dependencies.
-
-```bash
-python3 benchmarks/compare_aider.py --tool localmodel --case context-budget --model qwen2.5-coder:7b
-```
-
-results go under `${XDG_STATE_HOME:-~/.local/state}/localmodel/comparisons/` in a timestamped directory. override it with `--output new_directory`. `report.json` records model digest, hardware, versions, commits, wall time, process status, and patch scores after each trial. each tool has its own log, proposed patch when available, and test output. timing includes client startup and excludes model preparation and grading. compare both scores and logs. a single run is ten attempts on five issues. results stay on your machine.
-
-#### measure whether a failing example helps
-
-```bash
-python3 benchmarks/compare_aider.py --feedback-pairs 3 --model qwen2.5-coder:7b
-```
-
-the repair request follows the test output. when localmodel tries to finish with the target unchanged, it reads the file and gives the model one more opportunity to edit. a second unchanged answer is recorded as `unchanged`. each trial reports file changes separately from test scores.
-
-the **real model feedback benchmark** workflow runs each pair on its own hosted cpu runner and uploads the report, patches, and logs. a manual run allows 30 minutes per attempt. pushing a commit to a branch under `bench/run-reviewed/` runs the same suite with the local five-minute limit. each new branch or update starts one run.
-
-this runs nine localmodel sessions on the historical `context-budget` issue. for each pair, the model writes one draft. two new sessions then revise identical copies with the same request and time limit. the feedback session also sees the python check for `excerpt("café", 0) == ""` and its actual output on that draft. the control session receives only the revision request. the runner alternates which revision goes first. use `--tool aider --aider /path/to/aider` to run the same experiment with aider.
-
-to test a retry on a patch the model already wrote, pass its saved `focus.py`. the runner copies the file, records its sha256, and grades it once. each pair uses two fresh sessions with that same starting file and the same time limit. only the feedback session receives the new public test output. private test results stay in the report and logs.
-
-```bash
-python3 benchmarks/compare_aider.py --feedback-pairs 1 --replay-draft /path/to/focus.py --model qwen2.5-coder:7b
-```
-
-the runner reinserts each valid submission into the historical launcher and executes the public example inside a fresh bubblewrap sandbox. it grades the patch separately with the two original private tests. `report.json` records the starting file hash, public result and private score for each attempt. `pair_outcomes` counts pairs where both revisions passed, only the control passed, only the feedback revision passed, or neither passed. `failed_example_drafts` shows how often each revision fixed an observed public failure and passed private grading. an interrupted client or an ungradable initial draft makes the pair incomplete. each attempt directory keeps its submitted file and public output when available. three pairs are a small sample on one issue.
-
 ## working in a project
 
-the assistant can list, search, read, write, edit, rename, and delete files under the launch directory. file tools operate as the calling user and do not follow symlinks.
+the assistant can list, search, read, write, edit, rename, and delete files under the launch directory. file tools operate as the calling user and do not follow symlinks. a move requires an unused destination name. if another process takes the name first, the move fails and both entries stay in place.
 
-an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns a short excerpt from the current file and a suggested read offset. after two mismatches on the same file, the model must read it again before editing or overwriting it. if it ignores that instruction twice, localmodel stops the request and records the reason in `/trace`.
+the `write` tool can create a file directly. to replace an existing file, the model must have seen its complete contents in the current request, through a read, a previous write, or the numbered source supplied for a repair. for a paged read, it follows each `next_offset` through the end. the harness checks the contents again before saving. if another editor changed the file, the model gets a fresh read location and the conflict appears in `/trace`. the `edit` tool can still replace a unique block in a larger file.
 
-for a `/repair` target up to 8 kibibytes, localmodel includes a numbered copy when it fits the available prompt budget. the repair-specific system instruction lets the model finish by submitting several line replacements together. localmodel verifies the source still matches, checks every range, and saves the changes in one write. larger files use the paged file tools.
+localmodel serializes its own replacements and checks the destination immediately before renaming the prepared file. other programs that write during that final check and rename can still race with it. new file creation atomically reserves the name.
 
-with `/repair`, a mismatch on the named file also shows nearby numbered lines. the model can replace one of those lines, including with a multiline change, while the file still matches the preview. five mismatches at the same location in the same file contents stop the repair, even across rereads. for a `.py` target, localmodel checks python syntax before saving. identical replacements leave the file untouched. three attempts to save the same unchanged contents or the same syntactically invalid python stop the request and record the reason in `/trace`.
+an edit replaces one exact occurrence of the supplied text. a missing or ambiguous match returns an excerpt, a read offset, and nearby numbered lines when available. the model can replace a shown line while the file still matches that preview. after two misses, another exact edit or full write requires a reread. five misses at the same location in unchanged contents stop the request, even across rereads.
+
+after a third miss and a reread during an ordinary edit, localmodel asks for one replacement against the displayed lines. `/trace` records the retry and its result.
+
+to verify a repair with a project test, quote the command and any path containing spaces.
+
+```text
+/repair --check "python3 -m unittest discover -s tests" parser.py handle an empty input file
+```
+
+the check runs in a bubblewrap shell in the workspace, including when interactive shell tools are off. each check gets 60 seconds. localmodel tries up to three proposals. `verified` means the supplied check failed on the original file and passed on the saved edit. `check already passed` means it passed on both versions. use a check that exercises the requested behavior.
+
+for python files, a checked repair can retry individual functions. when the command directly runs a small workspace python script, localmodel can use its source to identify the function the check exercises. an external edit during verification leaves the repair unverified. use `/trace` for check results and rejected edits, and `/diff` to inspect the last saved change.
+
+for a `/repair` target up to 8 kibibytes, the model can submit several numbered ranges in one write when the source fits in context. a complete single-page read refreshes those line numbers. localmodel checks each range against the displayed file before saving. larger files use paged reads.
+
+before reporting a saved repair, localmodel compares the target on disk with the contents its file tools wrote. if another writer replaced the file, `/trace` reports `completion unconfirmed`. if the file returned to its starting contents, it reports `unchanged`.
+
+on the named target, an exact edit that would copy surrounding lines already present asks for a wider match. a deliberate repeat can include the whole original block in `old`. localmodel checks python syntax before saving a `.py` repair. it also rejects a newly introduced read of an unassigned local that it can identify before the first branch in a function. if a retry on the enclosing function produces no usable edit, the trace records the repair as `unverified`. use `/repair --check` to test the behavior on disk.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. the terminal shows which files it opened.
 - `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.
@@ -214,7 +188,7 @@ the server runs inside the same bubblewrap profile as a shell job. it can edit t
 for an ordinary chat turn, the launcher sends your input as a user message. its instructions go in a separate system message before the conversation history. when the model calls a tool, the launcher sends the result back in a follow-up message. the chat instructions live in two strings in the [launcher source](./localmodel).
 
 - `SYSTEM` tells the model how to inspect files, request tools with json, and return a final answer.
-- `SHELL_INSTRUCTIONS` adds the bash, poll, and stop actions when you enable bash with `/shell on` or `--shell`. in file-only mode the launcher tells the model it has no shell tool.
+- `SHELL_INSTRUCTIONS` adds the bash, poll, and stop actions when you enable bash. `/shell ask` also tells the model that each bash command needs approval. in file-only mode the launcher tells the model it has no shell tool.
 
 at `you>`, enter `/prompt` to see the system message for the next ordinary request, including project guidance and connected mcp tools. to inspect both source strings from your terminal, run this command.
 
@@ -249,15 +223,33 @@ localmodel --resume
 localmodel --resume --shell
 ```
 
-resume selects the saved backend and model by default. pass `-m owner/repo:quant` to switch models while keeping the conversation. the launcher waits for a new request. shell jobs end with the old process, and recorded commands are never replayed.
+resume opens the saved session locally. you can read `/trace` and `/diff` while the model server is offline. the first request that uses the model checks the saved backend and model. pass `-m owner/repo:quant` to switch models while keeping the conversation. the launcher waits for a new request. shell jobs end with the old process, and recorded commands are never replayed.
 
-each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private jsonl file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. files are grouped by the project's absolute path. they contain plaintext project excerpts and command output. one terminal can write a given session at a time.
+press ctrl+c to cancel the current input or interrupt a request and return to the interactive prompt. a shell command interrupted during its initial wait is stopped. ctrl+c during `/logs` stops following the output and leaves the job running. use `/jobs` to see active jobs and `/exit` or ctrl+d at an empty prompt to quit.
 
-before each chat step, including after a tool result, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, it reports compaction and asks the local model to summarize older messages. the chat continues with those notes, recent messages, and the active request. long individual messages can be excerpted for inference. the full transcript stays on disk. summaries can miss details.
+after an interrupt, use `/trace` for recorded tool results and `/diff` for saved changes. an interrupted tool can already have changed a file when its result is unconfirmed. compaction keeps each completed summary when you interrupt and resume.
+
+if the launcher stops after recording a write, edit, move, deletion, or directory creation but before delivering its result, resume adds the operation to the conversation once. a move includes both paths. the next request can check the workspace for changes you made while the launcher was closed.
+
+for new checked repairs, the conversation retains the check command, whether it ran on the original file or a saved edit, and an excerpt of its output. if the launcher stops during a check, its result stays pending in the transcript. you can ask what happened after resuming. a recorded pass applies to the file as it existed when the check ran.
+
+if a request fails after a file write, the error names the last file written. the session retains that information for the next request. use `/diff` to inspect the current contents.
+
+if the model sends an empty reply immediately after a successful `write` or `edit`, localmodel asks once for a plain-text status report. it supplies the original request, recent tool records, and the saved operation, all excerpted to fit. tools are disabled for that report. the transcript names the saved file and `/trace` records `completion unconfirmed`. a second empty reply or a tool request ends the turn with an error.
+
+after a successful `read`, an empty server reply gets one retry per tool loop. the retry uses the recorded read and the current permissions. it asks for the next json action in the prompt and leaves server-side json formatting off for that call. `/trace` includes the server’s finish reason when available.
+
+each interactive session appends model-visible messages, tool calls, tool results, and summaries to a private jsonl file under `${XDG_STATE_HOME:-~/.local/state}/localmodel/sessions/`. files are grouped by the project's absolute path. they contain plaintext project excerpts and command output. one terminal can write a given session at a time. after a process is killed, resume and enter `/trace` to see the last recorded operations. an unfinished request shows `completion unconfirmed`. resuming does not replay its commands.
+
+before each chat step, the launcher estimates prompt size from utf-8 bytes and reserves space for a reply. when history exceeds the remaining budget, compaction keeps earlier notes and messages verbatim if they fit in 2,400 bytes. larger batches go to the local model for summarization. an empty or malformed summary falls back to excerpts. the chat continues with those notes, recent messages, and the active request. long messages can be excerpted for inference. the full transcript stays on disk. generated summaries can miss details.
 
 ## bash jobs
 
-on ubuntu, install bubblewrap with `sudo apt install bubblewrap`. add `ripgrep` if you want the `rg` shell command. on systems with codex installed, the launcher can also use its bundled bubblewrap executable. run the isolation and model checks before opening shell chat.
+enter `/shell ask` at the chat prompt to review each new bash command the model proposes. the terminal shows the whole command with control characters escaped. type `y` or `yes` to run it once. enter or ctrl+c declines and returns you to the prompt. `/trace` records the decision. approval requires interactive input and output.
+
+this setting covers the model’s bash tool. commands you type with `/run` or supply to `/repair --check` run directly. file edits and connected mcp tools have their own permissions. after reopening a saved session, enter `/shell ask` to enable approvals again.
+
+install bubblewrap with `sudo apt install bubblewrap` on debian or ubuntu, or `sudo dnf install bubblewrap` on fedora. add `ripgrep` for the `rg` shell command. on systems with codex installed, the launcher can also use its bundled bubblewrap executable. run the isolation and model checks before opening shell chat.
 
 ```bash
 localmodel --shell --test-only
@@ -274,7 +266,11 @@ ask the model to run the project's tests, fix a failure, and rerun the check. to
 
 each job starts in `/workspace`, a writable mount of the launch directory. system tools under `/usr` are read-only. each job gets its own temporary home, temporary directory, and network namespace. preinstall project dependencies before starting an offline build. use a project checkout as the launch directory.
 
-commands return combined stdout and stderr, a job id, and an exit code on completion. `/jobs` lists jobs, `/logs id` follows new output, and `/stop id` terminates a job. ctrl+c while following logs returns to the prompt. ending the session stops its jobs. the launcher keeps the latest 6,000 bytes of unread output per job and reports discarded bytes.
+`--shell` checks shell isolation at startup. manual commands work before a model is loaded. commands return combined stdout and stderr, a job id, and an exit code on completion. `/jobs` lists jobs, `/logs id` follows new output, and `/stop id` terminates a job. ending the session stops its jobs. the launcher keeps the latest 6,000 bytes of unread output per job and reports discarded bytes.
+
+## benchmark models
+
+run `localmodel bench --runs 1` to try the selected model on three disposable projects. the benchmark guide covers setup, comparing models, running aider on the same hardware, and replaying failed repairs. [benchmark guide](./benchmarks/README.md)
 
 ## test the launcher
 
@@ -282,7 +278,7 @@ commands return combined stdout and stderr, a job id, and an exit code on comple
 python3 -m unittest discover -s tests -v
 ```
 
-the tests cover file tools, model selection, bash jobs, session recovery, compaction, and grading. ci exercises the compatible http api with scripted replies and runs real bubblewrap isolation. pull requests and releases start a fresh managed ollama installation and check model discovery through both apis. on pull requests, qwen2.5-coder 1.5b also reviews a small python change on cpu. use `localmodel bench` for measurements on actual model weights. set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` when running the tests locally to require the live isolation check.
+set `LOCALMODEL_REQUIRE_SANDBOX_TEST=1` to require the live bubblewrap check. ci also exercises managed setup, compatible servers, and a review with a local model. for live repair and resume commands, see the [benchmark guide](./benchmarks/README.md#live-workspace-tests).
 
 ## cut a release
 

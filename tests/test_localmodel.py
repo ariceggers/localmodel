@@ -220,6 +220,340 @@ class ReviewTests(unittest.TestCase):
         with patch.object(app, "chat", return_value='```json\n{"answer":"recovered"}\n```'), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(app.run_turn("demo", self.root, None, memory, "Try again"), "recovered")
 
+    def test_incomplete_edit_and_write_requests_share_the_protocol_retry_limit(self):
+        path = self.work / "notes.txt"
+        path.write_text("keep\n")
+        memory = app.Conversation()
+        bad = [{"action": "edit", "path": path.name, "old": "keep"},
+               {"action": "write", "path": path.name, "text": None},
+               {"action": "edit", "path": path.name, "old": "keep"}]
+        with patch.object(app, "chat", side_effect=map(json.dumps, bad)) as chat, \
+                patch.object(app, "perform", wraps=app.perform) as perform, self.assertRaisesRegex(app.LauncherError, "three"):
+            app.workspace_request("model", self.root, None, memory, "/repair notes.txt update it")
+        self.assertEqual(chat.call_count, 3)
+        self.assertIn('"new"', chat.call_args_list[1].args[1][-1]["content"])
+        self.assertIn('"text"', chat.call_args_list[2].args[1][-1]["content"])
+        perform.assert_not_called()
+        self.assertEqual(path.read_text(), "keep\n")
+        self.assertEqual(sum(e.get("event") == "invalid reply" for e in memory.last_trace["events"]), 3)
+
+    def test_model_can_correct_a_missing_replacement_and_intentionally_remove_text(self):
+        path = self.work / "notes.txt"
+        path.write_text("old value\n")
+        edit = {"action": "edit", "path": path.name, "old": "old "}
+        replies = [edit, {**edit, "new": ""}, {"answer": "saved"}]
+        with patch.object(app, "chat", side_effect=map(json.dumps, replies)), patch.object(app, "perform", wraps=app.perform) as perform:
+            app.workspace_request("model", self.root, None, app.Conversation(), "/repair notes.txt remove the prefix")
+        self.assertEqual(perform.call_count, 1)
+        self.assertEqual(path.read_text(), "value\n")
+
+    def test_identical_invalid_exact_edits_switch_once_to_the_current_function(self):
+        path = self.work / "app.py"
+        path.write_text("class Api:\n    def normalize(self, value):\n        return value\n")
+        bad = json.dumps({"action": "edit", "path": path.name, "old": "return value", "new": "if"})
+        corrected = {"edits": [{"before": "return value", "code": "if value is None:\n    return 0"}]}
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=[bad, bad, bad, json.dumps(corrected)]) as chat:
+            app.workspace_request("test", self.root, None, memory, "/repair app.py make Api.normalize handle None")
+        self.assertEqual(chat.call_count, 4)
+        self.assertIn("return 0", path.read_text())
+        self.assertEqual(memory.last_trace["outcome"], "answered")
+        self.assertIn("syntax recovery", [e.get("event") for e in memory.last_trace["events"]])
+
+    def test_unbound_edit_recovers_an_unnamed_function_and_continues_the_request(self):
+        path = self.work / "cart.py"
+        path.write_text("def total(n):\n    value = n\n    tax = 3\n    return value + tax\n")
+        bad = {"action": "edit", "path": path.name, "old": "value = n", "new": "value = n + tax"}
+        fixed = "def total(n):\n    tax = 3\n    return n * 2 + tax"
+        replies = [json.dumps(bad), fixed, '{"action":"write","path":"note.txt","text":"doubled"}', '{"answer":"done"}']
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=replies) as chat:
+            app.workspace_request("model", self.root, None, memory, "/repair cart.py double the price and write note.txt")
+        self.assertIn('"new": "value = n + tax"', chat.call_args_list[1].args[1][-1]["content"])
+        self.assertEqual(path.read_text(), fixed + "\n")
+        self.assertEqual((self.work / "note.txt").read_text(), "doubled")
+        self.assertIn("unbound local recovery", [e.get("event") for e in memory.last_trace["events"]])
+
+    def test_unchanged_function_retry_stops_and_records_the_failure(self):
+        path = self.work / "cart.py"
+        source = "def total(n):\n    value = n\n    tax = 3\n    return value + tax\n"
+        path.write_text(source)
+        bad = {"action": "edit", "path": path.name, "old": "value = n", "new": "value = n + tax"}
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=[json.dumps(bad), source]) as chat:
+            app.workspace_request("model", self.root, None, memory, "/repair cart.py double the price")
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(path.read_text(), source)
+        self.assertEqual(memory.last_trace["outcome"], "unverified")
+        self.assertIn("The target is unchanged.", memory.messages[-1]["content"])
+
+    def test_numbered_repair_changes_only_the_selected_duplicate_line(self):
+        path = self.work / "labels.py"
+        original = b"class Labels:\r\n    def label(self, old):\n        if old:\r\n            return 1\n        return 1"
+        path.write_bytes(original)
+        expected = original[:-1] + b"2"
+        replies = ['{"edits":[{"replace":"return 1","code":"return 2"}]}', "Choose the final return.",
+                   '{"edits":[{"replace":5,"code":"return 2"}]}']
+        trace = []
+        with patch.object(app, "chat", side_effect=replies) as chat:
+            outcome = app.checked_repair("model", self.root, app.Conversation(), path.name, "Fix Labels.label",
+                                         lambda: (path.read_bytes() == expected, "label is wrong"), trace, {})
+        self.assertEqual(outcome, "verified")
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertIn("5|        return 1", chat.call_args_list[-1].args[1][-1]["content"])
+        self.assertTrue(any("matches 2 lines" in event.get("error", "") for event in trace))
+
+    def test_revisits_unchanged_region_after_partial_checked_repair(self):
+        path = self.work / "sample.py"
+        original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
+        path.write_text(original)
+        same = "def one():\n    return 1"
+        replies = [same, '{"edits":[{"replace":6,"code":"return 3"}]}',
+                   "Update one.", same.replace("1", "4"), "Update the method.", '{"edits":[]}']
+        trace = []
+        check = lambda: ("return 4" in path.read_text(), "Two.value() failed")
+        with patch.object(app, "chat", side_effect=replies):
+            outcome = app.checked_repair("model", self.root, app.Conversation(), path.name,
+                                         "fix one and Two.value", check, trace, {}, check_source="Two.value()")
+        self.assertEqual(outcome, "verified")
+        self.assertEqual(path.read_text(), original.replace("return 1", "return 4").replace("return 2", "return 3"))
+
+    def test_checked_repair_runs_the_quoted_command_on_each_saved_candidate(self):
+        path = self.work / "small file.py"
+        path.write_text("def value():\n    return 2\n")
+        memory = app.Conversation()
+        observed = []
+
+        def check(call, wait):
+            self.assertEqual(call, {"action": "shell", "command": "python3 check.py"})
+            self.assertEqual(wait, 60)
+            observed.append(path.read_text().split()[-1])
+            return {"state": "done", "exit_code": int(observed[-1] != "4"), "output": "got " + observed[-1]}
+
+        replies = ["def value():\n    return 3", "The saved result is one too small.", "def value():\n    return 4"]
+        with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", side_effect=replies) as chat:
+            shell.return_value.action.side_effect = check
+            app.workspace_request("model", self.root, None, memory,
+                                  '/repair --check "python3 check.py" "small file.py" correct value')
+        self.assertEqual(observed, ["2", "3", "4"])
+        self.assertIn("one too small", chat.call_args_list[2].args[1][-1]["content"])
+        self.assertIn("got 3", chat.call_args_list[1].args[1][-1]["content"])
+        self.assertEqual(memory.last_trace["outcome"], "verified")
+        checks = [e["passed"] for e in memory.last_trace["events"] if e.get("event") == "repair check"]
+        self.assertEqual(checks, [False, False, True])
+        self.assertIn("got 4", memory.messages[-2]["content"])
+        self.assertIn("passed", memory.messages[-2]["content"])
+        shell.return_value.close.assert_called_once()
+
+    def test_checked_repair_keeps_valid_scoped_edits_and_retries_rejected_regions(self):
+        path = self.work / "sample.py"
+        original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
+        path.write_text(original)
+        bad = '{"edits":[{"before":"other function","code":"pass"}]}'
+        replies = ["def one():\n    return 4", bad, "Find the right anchor.", bad, "Find the right anchor.", bad]
+        trace = []
+        with patch.object(app, "chat", side_effect=replies):
+            result = app.checked_repair("model", self.root, app.Conversation(), path.name, "repair one and Two.value",
+                                        lambda: (True, "ok"), trace, {})
+        self.assertEqual(result, "unverified")
+        self.assertEqual(path.read_text(), original.replace("return 1", "return 4"))
+        self.assertEqual(sum(e.get("event") == "repair proposal rejected" for e in trace), 3)
+
+    def test_check_that_already_passed_cannot_verify_the_requested_repair(self):
+        path = self.work / "feature.py"
+        path.write_text("def ready():\n    return True\n")
+        memory = app.Conversation()
+        command = "python3 -B -c 'from feature import ready; assert isinstance(ready(), bool)'"
+
+        def check(call, wait):
+            self.assertEqual(call["command"], command)
+            run = app.subprocess.run(["bash", "-c", command], cwd=self.work, capture_output=True, text=True)
+            return {"state": "done", "exit_code": run.returncode, "output": run.stderr}
+
+        with patch.object(app, "ShellSession") as shell, \
+                patch.object(app, "chat", return_value="def ready():\n    return True  # enabled") as chat:
+            shell.return_value.action.side_effect = check
+            app.workspace_request("model", self.root, None, memory,
+                                  f'/repair --check "{command}" feature.py make ready return False')
+        self.assertIn("# enabled", path.read_text())
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(memory.last_trace["outcome"], "check already passed")
+        self.assertEqual([e["passed"] for e in memory.last_trace["events"] if e.get("event") == "repair check"],
+                         [True, True])
+        self.assertIn("before and after", json.loads(memory.messages[-1]["content"])["answer"])
+
+    def test_retry_preserves_an_accepted_function_outside_the_failing_check(self):
+        path = self.work / "policy.py"
+        base = "def quota():\n    return 0\n\ndef enabled():\n    return False\n"
+        failure = 'Traceback (most recent call last):\n  File "/workspace/check.py", line 9, in run\n    assert quota() == 4\nAssertionError'
+        foreign_frame = '  File "/workspace/elsewhere.py", line 2, in quota\n    raise ValueError("wrong")\nValueError: wrong'
+        cases = [(failure, "", ["quota"]), ("wrong result", "assert quota() == 4", ["quota"]),
+                 (foreign_frame, "", ["quota", "enabled"]), ("exit 1", "", ["quota", "enabled"])]
+        for output, check_source, expected in cases:
+            with self.subTest(output=output, check_source=check_source):
+                path.write_text(base)
+                trace = []
+                calls = []
+                def propose(model, target, lines, name, start, end, *args, **kwargs):
+                    calls.append(name)
+                    if name == "quota":
+                        value = 2 if calls.count(name) == 1 else 4
+                        code = f"def quota():\n    return {value}"
+                    else:
+                        code = "def enabled():\n    return True"
+                    return [{"start": start, "end": end, "text": code}]
+                with patch.object(app, "propose_region", side_effect=propose):
+                    result = app.checked_repair("model", self.root, app.Conversation(), path.name,
+                                                "Fix quota and enabled.", lambda: ("return 4" in path.read_text(), output),
+                                                trace, {}, check_source=check_source)
+                self.assertEqual(result, "verified")
+                self.assertEqual(calls, ["quota", "enabled"] + expected)
+                self.assertEqual(path.read_text(), base.replace("return 0", "return 4").replace("False", "True"))
+
+    def test_public_check_can_identify_the_target_when_the_request_names_no_function(self):
+        import subprocess
+        import sys
+
+        path = self.work / "cache.py"
+        untouched = "def unrelated():\n    return 'keep'\n"
+        path.write_text("def quota():\n    return 0\n\n" + untouched)
+        checker = self.work / "check size.py"
+        checker.write_text("from cache import quota\nassert quota() == 2")
+        memory = app.Conversation()
+        def check(call, wait):
+            run = subprocess.run([sys.executable, "-B", checker.name], cwd=self.work, capture_output=True, text=True)
+            return {"state": "done", "exit_code": run.returncode, "output": "ok" if not run.returncode else "wrong size"}
+        with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", return_value="def quota():\n    return 2") as chat:
+            shell.return_value.action.side_effect = check
+            app.workspace_request("model", self.root, None, memory,
+                                  '/repair --check \'python3 -B "check size.py"\' cache.py fix the cache size')
+        self.assertEqual(memory.last_trace["outcome"], "verified")
+        self.assertEqual([e["symbol"] for e in memory.last_trace["events"] if e.get("event") == "repair region"], ["quota"])
+        self.assertNotIn(untouched, chat.call_args.args[1][-1]["content"])
+        self.assertTrue(path.read_text().endswith(untouched))
+
+    def test_check_source_only_reads_a_small_literal_workspace_script(self):
+        checker = self.work / "check.py"
+        checker.write_text("assert quota() == 2")
+        (self.work / "alias.py").symlink_to(checker)
+        for cmd in ("python3 -m unittest", "python3 check.py && python3 other.py", "python3 *.py",
+                    "python3 ../check.py", "python3 /somewhere/check.py", "python3 alias.py", "python3 'bad"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(app.python_check_source(self.root, cmd), "")
+        checker.write_bytes(b"x" * 3073)
+        self.assertEqual(app.python_check_source(self.root, "python3 -IB check.py"), "")
+
+    def test_checked_repair_stops_when_the_check_replaces_the_saved_candidate(self):
+        path = self.work / "answer.py"
+        path.write_text("def answer():\n    return 1\n")
+        checks = []
+        def check():
+            checks.append(path.read_text())
+            if len(checks) == 2:
+                path.write_text("# change from another process\n")
+            return True, "ok"
+        trace = []
+        with patch.object(app, "chat", return_value="def answer():\n    return 2") as chat:
+            outcome = app.checked_repair("model", self.root, app.Conversation(), path.name, "fix answer", check, trace, {})
+        self.assertEqual(outcome, "unverified")
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(path.read_text(), "# change from another process\n")
+        self.assertFalse(trace[-1]["passed"])
+
+    def test_paged_repair_cannot_claim_an_external_write(self):
+        path = self.work / "large.txt"
+        baseline = "a" * 70000
+        for response in ({"answer": "finished"}, {"action": "write", "path": path.name, "text": "stale replacement"}):
+            with self.subTest(response=response):
+                path.write_text(baseline)
+                def reply(*args, **kwargs):
+                    path.write_text("saved in another terminal")
+                    return json.dumps(response)
+                trace = []
+                with patch.object(app, "chat", side_effect=reply) as chat:
+                    result = app.checked_repair("model", self.root, app.Conversation(), path.name, "change the file",
+                                                lambda: (path.read_text() != baseline, ""), trace, {})
+                self.assertEqual(result, "unverified")
+                self.assertEqual(sum(e.get("event") == "repair check" for e in trace), 1)
+                self.assertEqual(trace[-1]["event"], "repair conflict")
+                self.assertEqual(chat.call_count, 1)
+                self.assertEqual(path.read_text(), "saved in another terminal")
+
+    def test_checked_repair_scopes_requirements_and_indents_method_edits(self):
+        source = self.work / "units.py"
+        source.write_bytes(b"def total(n):\r\n    return n\r\n\r\nclass Meter:\r\n    def reset(self, n):\r\n        self.n = n\r\n")
+        observed = []
+        def reply(model, messages, **kwargs):
+            prompt = messages[-1]["content"]
+            observed.append(prompt)
+            if kwargs["plain_text"]:
+                return "def total(n):\n    return max(n, 0)"
+            return json.dumps({"edits": [{"before": "self.n = n", "code": "if n < 0:\n    raise ValueError(n)"}]})
+        with patch.object(app, "chat", side_effect=reply):
+            outcome = app.checked_repair("test", self.root, app.Conversation(), source.name,
+                                         "Clamp total to zero. Make Meter.reset reject negative readings.",
+                                         lambda: (b"max(n, 0)" in source.read_bytes(), "actual = total(-1)"),
+                                         [], {}, check_source="assert total(-1) == 0")
+        self.assertEqual(outcome, "verified")
+        self.assertNotIn("reject negative", observed[0])
+        self.assertNotIn("assert total", observed[1])
+        self.assertIn(b"        if n < 0:\r\n            raise ValueError(n)\r\n", source.read_bytes())
+
+    def test_scoped_request_preserves_pasted_examples_and_tracebacks(self):
+        regions = [("encode", 1, 4), ("decode", 6, 9)]
+        example = ("Fix encode. Also check decode.\n\n"
+                   "for value in inputs:\n    assert decode(encode(value)) == value\n"
+                   "AssertionError: round-trip failed.  \n")
+        for name, _, _ in regions:
+            self.assertEqual(app.scoped_request(example, name, regions), example)
+
+    def test_checked_method_repair_preserves_separators_inside_string_literals(self):
+        path = self.work / "label.py"
+        original = b'class Label:\r\n    def value(self):\r\n        return "old"\r\n'
+        for separator in ("\u2028", "\x85", "\f"):
+            with self.subTest(separator=repr(separator)):
+                path.write_bytes(original)
+                literal = '"first' + separator + 'second"'
+                expected = original.replace(b'"old"', literal.encode())
+                proposal = {"edits": [{"replace": 'return "old"', "code": "return " + literal}]}
+                with patch.object(app, "chat", return_value=json.dumps(proposal)):
+                    outcome = app.checked_repair("model", self.root, app.Conversation(), path.name,
+                                                 "Fix Label.value", lambda: (path.read_bytes() == expected, ""), [], {})
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(outcome, "verified")
+
+    def test_checked_paged_repair_can_only_write_the_named_target(self):
+        path = self.work / "large"
+        path.write_text("old\n" + ("x" * 65536))
+        checker = self.work / "test.txt"
+        checker.write_text("original")
+        replies = [json.dumps({"action": "write", "path": checker.name, "text": "ignore"}),
+                   json.dumps({"action": "edit", "path": path.name, "old": "old", "new": "new"}),
+                   '{"answer":"saved"}']
+        trace = []
+        with patch.object(app, "chat", side_effect=replies):
+            result = app.checked_repair("model", self.root, app.Conversation(), path.name, "rename the prefix",
+                                        lambda: (path.read_text().startswith("new"), ""), trace, {})
+        self.assertEqual(result, "verified")
+        self.assertEqual(checker.read_text(), "original")
+        self.assertTrue(any("can only edit" in event.get("error", "") for event in trace))
+
+    def test_checked_repair_reports_timeout_and_keeps_a_failing_saved_edit(self):
+        path = self.work / "data"
+        path.write_text("old\n")
+        memory = app.Conversation()
+        replies = ['{"edits":[{"start":1,"end":1,"text":"changed"}]}', '{"edits":[]}', '{"edits":[]}']
+        with patch.object(app, "ShellSession") as shell, patch.object(app, "chat", side_effect=replies):
+            shell.return_value.action.side_effect = lambda call, **kw: {"state": "running", "job": 22, "output": ""}
+            app.workspace_request("model", self.root, None, memory, '/repair --check "slow command" data update it')
+        self.assertEqual(memory.last_trace["outcome"], "unverified")
+        self.assertEqual(path.read_text(), "changed\n")
+        stops = [call.args[0] for call in shell.return_value.action.call_args_list if call.args[0]["action"] == "stop"]
+        self.assertEqual(stops, [{"action": "stop", "job": 22}] * 2)
+        first_check = next(e for e in memory.last_trace["events"] if e.get("event") == "repair check")
+        self.assertIn("timed out", first_check["output"])
+
     def test_repair_retries_an_explanation_with_the_current_file_then_saves(self):
         source = self.work / "small file.py"
         source.write_text("actual = 5\n")
@@ -324,6 +658,48 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(memory.last_trace["outcome"], "answered")
         self.assertTrue(memory.last_trace["events"][-1]["changed"])
 
+    def test_full_target_read_keeps_numbered_edits_available_against_the_bytes_read(self):
+        source = self.work / "value.py"
+        read = {"action": "read", "path": "./value.py", "offset": None}
+        submit = {"action": "submit", "edits": [{"start": 2, "end": 2, "text": "    return 7"}]}
+        for concurrent in (False, True):
+            with self.subTest(concurrent=concurrent):
+                source.write_bytes(b"def fetch():\r\n    return 1\r\n")
+                memory = app.Conversation()
+                replies = iter((read, submit, {"answer": "Stopped."}))
+                def chat(model, messages, **kwargs):
+                    call = next(replies)
+                    if call is read:
+                        source.write_bytes(b"def fetch():\r\n    return 3\r\n")
+                    if call is submit:
+                        self.assertIn('"action":"submit"', messages[0]["content"])
+                        self.assertIn("2|    return 3", messages[-1]["content"])
+                        self.assertEqual(messages[-1]["content"].count("return 3"), 1)
+                        if concurrent:
+                            source.write_bytes(b"def fetch():\r\n    return 5\r\n")
+                    return json.dumps(call)
+                with patch.object(app, "chat", side_effect=chat):
+                    app.workspace_request("demo", self.root, None, memory, "/repair value.py update the return value")
+                self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed" if concurrent else "answered")
+                self.assertEqual(source.read_bytes(), b"def fetch():\r\n    return %d\r\n" % (5 if concurrent else 7))
+
+    def test_a_partial_or_other_file_read_keeps_its_actual_page(self):
+        target = self.work / "large.txt"
+        target.write_text("a" * app.PAGE + "tail\n")
+        (self.work / "other.txt").write_text("other contents\n")
+        actions = [{"action": "read", "path": target.name},
+                   {"action": "read", "path": target.name, "offset": app.PAGE},
+                   {"action": "read", "path": "other.txt"},
+                   {"action": "edit", "path": target.name, "old": "tail", "new": "end"},
+                   {"answer": "done"}]
+        with patch.object(app, "chat", side_effect=map(json.dumps, actions)) as chat:
+            app.workspace_request("demo", self.root, None, app.Conversation(), "/repair large.txt update the last line")
+        for call, expected in zip(chat.call_args_list[1:4],
+                                  [("a" * app.PAGE, app.PAGE), ("tail\n", None), ("other contents\n", None)]):
+            reply = call.args[1][-1]["content"].removeprefix("Tool result: ")
+            self.assertEqual(json.loads(reply), {"text": expected[0], "next_offset": expected[1]})
+        self.assertTrue(target.read_text().endswith("end\n"))
+
     def test_repair_submission_is_atomic_and_rejects_stale_or_unseen_source(self):
         source = self.work / "focus.py"
         source.write_text("x = 1\ny = 2\n")
@@ -381,14 +757,136 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(memory.last_trace["outcome"], "unchanged")
         self.assertEqual(source.read_text(), "x = 1\n")
 
+    def test_named_repair_cannot_claim_another_writers_contents(self):
+        source = self.work / "score.py"
+        for first_action in ("answer", "edit", "submit"):
+            with self.subTest(first_action=first_action):
+                source.write_text("score = 0\n")
+                memory = app.Conversation()
+                calls = 0
+                def chat(model, messages, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if first_action == "edit" and calls == 1:
+                        return json.dumps({"action": "edit", "path": source.name, "old": "0", "new": "1"})
+                    source.write_text("score = 10\n")
+                    if first_action == "submit" and calls == 1:
+                        return json.dumps({"action": "submit", "edits": [{"start": 1, "end": 1, "text": "score = 1"}]})
+                    return '{"answer":"Fixed."}'
+                with patch.object(app, "chat", side_effect=chat), contextlib.redirect_stdout(io.StringIO()) as out:
+                    app.workspace_request("demo", self.root, None, memory, "/repair score.py set score to one")
+                self.assertEqual(source.read_text(), "score = 10\n")
+                self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+                self.assertIn("score.py", memory.messages[-1]["content"])
+                self.assertNotIn("Fixed.", out.getvalue())
+
+    def test_submit_detects_a_concurrent_replacement_before_reporting_success(self):
+        source = self.work / "score.py"
+        source.write_text("score = 0\n")
+        memory = app.Conversation()
+        write = app.write_text
+        def replace_after_save(*args):
+            write(*args)
+            self.assertEqual(source.read_text(), "score = 1\n")
+            source.write_text("score = 10\n")
+        submit = {"action": "submit", "edits": [{"start": 1, "end": 1, "text": "score = 1"}]}
+        with patch.object(app, "write_text", side_effect=replace_after_save), \
+                patch.object(app, "chat", return_value=json.dumps(submit)) as chat:
+            app.workspace_request("demo", self.root, None, memory, "/repair score.py set score to one")
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(source.read_text(), "score = 10\n")
+        self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+        self.assertTrue(any(e.get("action") == "submit" and e.get("changed") for e in memory.last_trace["events"]))
+        self.assertEqual(memory.last_trace["events"][-1]["event"], "repair conflict")
+
+    def test_named_repair_retries_with_a_wider_match_before_saving(self):
+        path = self.work / "worker.py"
+        source = "from contextlib import contextmanager\n\n@contextmanager\ndef session():\n    setup()\n    yield value\n"
+        path.write_text(source)
+        header = "def session():"
+        block = source[source.index(header):]
+        inode = path.stat().st_ino
+        bad = {"action": "edit", "path": path.name, "old": header, "new": block}
+        good = {**bad, "old": block, "new": block.replace("setup()", "setup(value)")}
+        replies = iter([bad, good, {"answer": "Updated setup."}])
+        def reply(model, messages, **kwargs):
+            call = next(replies)
+            if call == good:
+                self.assertIn("already present", messages[-1]["content"])
+                self.assertEqual(path.read_text(), source)
+                self.assertEqual(path.stat().st_ino, inode)
+            return json.dumps(call)
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=reply):
+            app.workspace_request("test", self.root, None, memory, "/repair worker.py update setup")
+        self.assertEqual(path.read_text(), source.replace("setup()", "setup(value)"))
+        edits = [event for event in memory.last_trace["events"] if event.get("action") == "edit"]
+        self.assertIn("already present", edits[0]["error"])
+        self.assertTrue(edits[1]["changed"])
+
+    def test_overlapping_exact_repairs_respect_line_boundaries_and_explicit_repetition(self):
+        path = self.work / "notes.txt"
+        for eol in ("\n", "\r\n", "\r"):
+            with self.subTest(eol=repr(eol)):
+                source = eol.join(["header", "line one", "line two"])
+                path.write_bytes(source.encode())
+                target = app.RepairTarget(path.name)
+                def edit(old, new):
+                    return app.file_tool(self.root, {"action": "edit", "path": path.name, "old": old, "new": new}, {}, target)
+                with self.assertRaisesRegex(ValueError, "already present"):
+                    edit("line two", eol + source)
+                with self.assertRaisesRegex(ValueError, "already present"):
+                    edit("header", "header\nline one\nline two\n")
+                self.assertEqual(path.read_bytes(), source.encode())
+                # An explicit duplication replaces the entire original block.
+                self.assertTrue(edit(source, source + eol + source)["changed"])
+                self.assertEqual(path.read_bytes(), (source + eol + source).encode())
+                path.write_bytes(source.encode())
+                # A partial line match is not the proposed surrounding block.
+                self.assertTrue(edit("header", "header" + eol + "line")["changed"])
+                path.write_bytes(source.encode())
+                self.assertTrue(edit("line two", "line two" + eol + eol)["changed"])
+
+    def test_repair_rejects_new_unbound_locals_across_edit_write_and_submit(self):
+        path = self.work / "price.py"
+        source = "def price(n):\n    total = n * 2\n    fee = 3\n    return total + fee\n"
+        bad = source.replace("n * 2", "n + fee")
+        path.write_text(source)
+        info = path.stat()
+        for call in ({"action": "edit", "old": "n * 2", "new": "n + fee"},
+                     {"action": "write", "text": bad},
+                     {"action": "submit", "edits": [{"start": 2, "end": 2, "text": "    total = n + fee"}]}):
+            with self.subTest(action=call["action"]):
+                repair = app.RepairTarget(path.name)
+                repair.submit_source = source
+                reads = {}
+                app.perform(self.root, {"action": "read", "path": path.name}, reads=reads)
+                with self.assertRaisesRegex(ValueError, "price reads local variable 'fee' before"):
+                    app.perform(self.root, {**call, "path": path.name}, repair=repair, reads=reads)
+                self.assertEqual(path.read_text(), source)
+                self.assertEqual(path.stat().st_ino, info.st_ino)
+        # A pre-existing defect elsewhere in the file must still allow a separate repair.
+        path.write_text(bad + "\ndef scale(*args, **kw):\n    return args[0] * kw['factor']\n")
+        result = app.perform(self.root, {"action": "edit", "path": path.name, "old": "args[0]", "new": "sum(args)"},
+                             repair=app.RepairTarget(path.name))
+        self.assertTrue(result["changed"])
+
+    def test_local_read_guard_leaves_conditional_bindings_and_handled_errors_to_runtime_checks(self):
+        source = ("def optional(flag):\n    if flag:\n        variable = 1\n        return variable\n"
+                  "def handled():\n    try:\n        return item\n    except UnboundLocalError:\n        item = 1\n"
+                  "def variadic(x, /, *args, opt=1, **kw):\n    return x, args, opt, kw\n")
+        self.assertEqual(list(app.unbound_entry_reads(compile(source, "sample.py", "exec"))), [])
+
     def test_named_repair_rejects_invalid_python_and_stale_line_edits(self):
         source = self.work / "focus.py"
         original = b"items = [{'value': n} for n in range(2)]\n"
         source.write_bytes(original)
         repair = app.RepairTarget(source.name)
         failures = {}
+        reads = {}
         def act(action, **args):
-            return app.file_tool(self.root, {"path": source.name, "action": action, **args}, failures, repair)
+            return app.file_tool(self.root, {"path": source.name, "action": action, **args}, failures, repair, reads=reads)
+        act("read")
         act("edit", old="missing", new="")
         for action, args in [("edit", {"old": "n}", "new": "n"}),
                              ("write", {"text": "items = [1"}),
@@ -405,9 +903,10 @@ class ReviewTests(unittest.TestCase):
         other = self.work / "other.py"
         app.file_tool(self.root, {"action": "write", "path": other.name, "text": "items = ["}, failures, repair)
         self.assertEqual(other.read_text(), "items = [")
-        with self.assertRaisesRegex(ValueError, "only for a shown repair target line"):
+        with self.assertRaisesRegex(ValueError, "only for a line shown"):
             app.file_tool(self.root, {"action": "edit", "path": other.name, "line": 1, "new": ""}, failures, repair)
         source.write_text("items = [")
+        act("read")
         self.assertTrue(act("write", text="items = []")["ok"])
 
     def test_named_repair_bounds_repeated_misses_across_fresh_reads(self):
@@ -423,6 +922,69 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(chat.call_count, 9)
         self.assertEqual(source.read_text(), "result = 0\n")
         self.assertIn("five edit mismatches", memory.last_trace["outcome"])
+
+    def test_ordinary_line_retry_is_scoped_to_the_file_and_preserves_later_edits(self):
+        path = self.work / "guide.md"
+        path.write_bytes(b"Use two workers.\r\n# user note\r\n")
+        other = self.work / "other.md"
+        other.write_bytes(path.read_bytes())
+        previews = {}
+        def edit(name, **args):
+            return app.file_tool(self.root, {"action": "edit", "path": name, **args}, previews)
+        miss = edit(path.name, old="wrong text", new="Use four workers.")
+        self.assertIn({"line": 1, "text": "Use two workers."}, miss["lines"])
+        with self.assertRaisesRegex(ValueError, "only for a line shown"):
+            edit(other.name, line=1, new="unrelated replacement")
+        path.write_bytes(path.read_bytes() + b"another note\r\n")
+        with self.assertRaisesRegex(ValueError, "file has changed"):
+            edit(path.name, line=1, new="Use four workers.")
+        edit(path.name, old="wrong text", new="Use four workers.")
+        app.file_tool(self.root, {"action": "read", "path": path.name}, previews)
+        self.assertTrue(edit(path.name, line=1, new="Use four workers.")["ok"])
+        self.assertEqual(path.read_bytes(), b"Use four workers.\r\n# user note\r\nanother note\r\n")
+        self.assertEqual(other.read_bytes(), b"Use two workers.\r\n# user note\r\n")
+
+    def test_ordinary_edit_misses_remain_bounded_across_rereads(self):
+        path = self.work / "guide.md"
+        path.write_text("existing line\n")
+        previews = {}
+        miss = {"action": "edit", "path": path.name, "old": "missing line", "new": "new line"}
+        for _ in range(4):
+            app.file_tool(self.root, miss, previews)
+            app.file_tool(self.root, {"action": "read", "path": path.name}, previews)
+        with self.assertRaisesRegex(app.LauncherError, "five edit mismatches"):
+            app.file_tool(self.root, miss, previews)
+        self.assertEqual(path.read_text(), "existing line\n")
+
+    def test_scoped_line_retry_checks_the_snapshot_and_cannot_dispatch_another_tool(self):
+        path = self.work / "guide.md"
+        other = self.work / "other"
+        other.write_text("keep")
+        original = "Use 2 workers.\n# user note\n"
+        miss = {"action": "edit", "path": path.name, "old": "workers = 2", "new": "workers = 4"}
+        read = {"action": "read", "path": path.name, "offset": 0}
+        valid = {"line": 1, "new": "Use 4 workers."}
+        for proposal, competing_save in ((valid, False), (valid, True), ({"action": "delete", "path": other.name}, False)):
+            with self.subTest(proposal=proposal, competing_save=competing_save):
+                path.write_text(original)
+                responses = iter([miss, read, miss, read, miss, {"answer": "finished"}])
+                def reply(model, messages, **kwargs):
+                    if "Translate the attempted edit" in messages[0]["content"]:
+                        self.assertEqual(json.loads(messages[-1]["content"])["path"], path.name)
+                        if competing_save:
+                            path.write_text(original + "later edit\n")
+                        return json.dumps(proposal)
+                    return json.dumps(next(responses))
+                memory = app.Conversation()
+                with patch.object(app, "chat", side_effect=reply):
+                    app.workspace_request("test", self.root, None, memory, "raise the worker count to four")
+                expected = original.replace("2", "4") if proposal == valid else original
+                if competing_save:
+                    expected = original + "later edit\n"
+                self.assertEqual(path.read_text(), expected)
+                self.assertEqual(other.read_text(), "keep")
+                retries = [e for e in memory.last_trace["events"] if e.get("event") == "line retry"]
+                self.assertEqual(retries, [{"event": "line retry", "path": path.name, "proposed": proposal == valid}])
 
     def test_stale_edit_loop_stops_before_turn_limit_and_saves_the_reason(self):
         source = self.work / "focus.py"
@@ -454,6 +1016,26 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(trace[-1]["reason"], "repeated inspection")
         self.assertEqual(json.loads(memory.messages[-1]["content"])["answer"], answer)
 
+    def test_empty_answer_after_edit_does_not_reopen_tools_or_bypass_repair_verification(self):
+        path = self.work / "limit.txt"
+        path.write_text("limit=1")
+        replies = iter(['{"action":"edit","path":"limit.txt","old":"1","new":"2"}', '{"answer":" "}'])
+        def reply(model, messages, **kwargs):
+            if kwargs.get("plain_text"):
+                self.assertEqual(path.read_text(), "limit=2")
+                path.write_text("limit=1")
+                return "Saved the edit to limit.txt."
+            return next(replies)
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=reply), patch.object(app, "perform", wraps=app.perform) as perform:
+            app.workspace_request("demo", self.root, None, memory, "/repair limit.txt raise the limit")
+        self.assertEqual(perform.call_count, 1)
+        self.assertEqual(path.read_text(), "limit=1")
+        self.assertEqual(memory.last_trace["outcome"], "unchanged")
+        answer = json.loads(memory.messages[-1]["content"])["answer"]
+        self.assertIn("matches its starting contents", answer)
+        self.assertNotIn("Saved the edit", answer)
+
 
 class McpTests(unittest.TestCase):
     def setUp(self):
@@ -474,6 +1056,7 @@ class McpTests(unittest.TestCase):
             cli.command("/shell on")
             cli.command("/mcp connect " + " ".join(self.command))
             server = cli.mcp
+            self.assertEqual(server.action({"action": "mcp_list", "offset": None}), server.action({"action": "mcp_list"}))
             replies = ['{"action":"mcp_list"}', '{"action":"mcp_schema","name":"python_symbols"}',
                        '{"action":"mcp","name":"python_symbols","arguments":{"path":"calc.py"}}',
                        '{"answer":"total is on line 1."}']
@@ -539,6 +1122,52 @@ send(id=msg["id"], result={"content": [], "structuredContent": {"answer": 42}})
 
 
 class BackendTests(unittest.TestCase):
+    def test_only_a_completed_generation_without_text_is_recoverable(self):
+        message = {"content": ""}
+        native = {"message": message, "done": True, "done_reason": "length", "eval_count": 17}
+        usage = app.Counter()
+        with patch.object(app, "api", return_value=native), self.assertRaises(app.EmptyReply):
+            app.chat("test", [], usage=usage)
+        self.assertEqual(usage["eval_count"], 17)
+        server = app.ServerModel("http://localhost:1234/v1", "test")
+        for model, result in [
+                ("test", {**native, "done": False}),
+                (server, {"choices": [{"message": message, "finish_reason": "content_filter"}]}),
+                (server, {"choices": [{"message": {**message, "refusal": "declined"}}]}),
+                (server, {"choices": [{"message": {**message, "tool_calls": [{"id": "1"}]}}]}),
+                (server, {"choices": []})]:
+            with self.subTest(result=result), patch.object(app, "api", return_value=result), \
+                    self.assertRaises(app.LauncherError) as stopped:
+                app.chat(model, [])
+            self.assertNotIsInstance(stopped.exception, app.EmptyReply)
+
+    def test_chat_timeout_is_configurable_for_both_backends(self):
+        with patch.dict(os.environ, {"LOCALMODEL_CHAT_TIMEOUT": "900"}), \
+                patch.object(app.http.client, "HTTPConnection") as transport:
+            transport.return_value.getresponse.side_effect = TimeoutError()
+            for endpoint in ("chat", "chat/completions"):
+                with self.subTest(endpoint=endpoint), self.assertRaisesRegex(app.LauncherError, "900 seconds"):
+                    app.api(endpoint, {})
+                self.assertEqual(transport.call_args.kwargs["timeout"], 900)
+                transport.return_value.close.assert_called()
+            with self.assertRaises(TimeoutError):
+                app.api("version", timeout=2)
+            self.assertEqual(transport.call_args.kwargs["timeout"], 2)
+        for setting in ("0", "bad"):
+            with patch.dict(os.environ, {"LOCALMODEL_CHAT_TIMEOUT": setting}), \
+                    self.assertRaisesRegex(app.LauncherError, "LOCALMODEL_CHAT_TIMEOUT"):
+                app.api("chat", {})
+
+    def test_interrupting_an_inference_request_closes_the_connection(self):
+        with patch.object(app.http.client, "HTTPConnection") as transport:
+            transport.return_value.getresponse.side_effect = KeyboardInterrupt()
+            for endpoint in ("chat", "chat/completions", "pull"):
+                with self.subTest(endpoint=endpoint), self.assertRaises(KeyboardInterrupt) as stopped:
+                    app.api(endpoint, {})
+                expected = KeyboardInterrupt if endpoint == "pull" else app.InferenceInterrupted
+                self.assertIs(type(stopped.exception), expected)
+            self.assertEqual(transport.return_value.close.call_count, 3)
+
     def test_json_mode_falls_back_only_on_explicit_format_rejection(self):
         model = app.ServerModel("http://127.0.0.1:1234/v1", "format-test")
         reply = {"choices": [{"message": {"content": '{"answer":"ok"}'}}]}
@@ -688,6 +1317,69 @@ class WorkspaceTests(unittest.TestCase):
         self.tool("delete", "run")
         self.assertEqual(self.tool("list", ".")["entries"], [])
 
+    def test_move_preserves_occupied_file_directory_and_dangling_link(self):
+        source = self.work / "source"
+        source.write_text("draft")
+        target = self.work / "target"
+        target.write_text("published")
+        with self.assertRaises(FileExistsError):
+            self.tool("move", source.name, to=target.name)
+        self.assertEqual(source.read_text(), "draft")
+        self.assertEqual(target.read_text(), "published")
+        link = self.work / "link"
+        link.symlink_to("missing")
+        with self.assertRaises(FileExistsError):
+            self.tool("move", source.name, to=link.name)
+        self.assertEqual(link.readlink(), Path("missing"))
+        folder = self.work / "folder"
+        folder.mkdir()
+        self.tool("move", source.name, to="folder/source")
+        empty = self.work / "empty"
+        empty.mkdir()
+        with self.assertRaises(FileExistsError):
+            self.tool("move", folder.name, to=empty.name)
+        self.assertEqual(list(empty.iterdir()), [])
+        self.tool("move", folder.name, to="empty/renamed")
+        self.assertEqual((empty / "renamed/source").read_text(), "draft")
+
+    def test_two_moves_to_one_name_preserve_both_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(2)
+        def move(name):
+            (self.work / name).write_text(name)
+            start.wait(timeout=5)
+            try:
+                self.tool("move", name, to="result")
+            except FileExistsError:
+                return False
+            return True
+
+        names = ["first", "second"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = dict(zip(names, pool.map(move, names)))
+        winner = (self.work / "result").read_text()
+        loser, = [name for name in names if name != winner]
+        self.assertEqual(outcomes, {winner: True, loser: False})
+        self.assertFalse((self.work / winner).exists())
+        self.assertEqual((self.work / loser).read_text(), loser)
+
+    def test_move_rejects_invalid_names_and_unavailable_atomic_rename(self):
+        source = self.work / "source"
+        source.write_text("draft")
+        for path, dest in (("source\0suffix", "new"), ("source", "new\0suffix")):
+            with self.subTest(path=path, dest=dest), self.assertRaises(ValueError):
+                self.tool("move", path, to=dest)
+        with patch("ctypes.CDLL", return_value=object()), self.assertRaises(OSError) as caught:
+            self.tool("move", "source", to="new")
+        self.assertEqual(caught.exception.errno, app.errno.ENOSYS)
+        self.assertEqual(list(self.work.iterdir()), [source])
+        self.assertEqual(source.read_text(), "draft")
+        with self.assertRaises(FileNotFoundError) as missing:
+            self.tool("move", "missing", to="free")
+        self.assertEqual((missing.exception.filename, missing.exception.filename2), ("missing", "free"))
+
     def test_paged_read_and_ambiguous_edit(self):
         text = "é" * app.PAGE + "\r\nhello"
         self.tool("write", "words", text=text)
@@ -697,6 +1389,84 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.tool("edit", "words", old="é", new="z")
         self.assertEqual((self.work / "words").read_bytes(), text.encode())
+
+    def test_null_offset_from_model_reads_the_first_page_and_keeps_the_write_guard(self):
+        path = self.work / "focus.py"
+        path.write_text("a" * (app.PAGE + 1))
+        reads = {}
+        def call(action, **fields):
+            return app.file_tool(self.root, {"action": action, "path": path.name, **fields}, {}, reads=reads)
+
+        self.assertEqual(call("read", offset=None), {"text": "a" * app.PAGE, "next_offset": app.PAGE})
+        self.assertTrue(call("write", text="short")["read_required"])
+        self.assertEqual(call("read", offset=app.PAGE)["text"], "a")
+        self.assertTrue(call("write", text="short")["ok"])
+        self.assertEqual(self.tool("list", ".", offset=None), self.tool("list", "."))
+        for invalid in (False, True, -1, "0", 0.0):
+            with self.subTest(offset=invalid), self.assertRaises(ValueError):
+                call("read", offset=invalid)
+
+    def test_whole_file_write_requires_contiguous_current_pages(self):
+        path = self.work / "words"
+        path.write_bytes(("é" * app.PAGE + "\r\ntail").encode())
+        reads = {}
+        def call(action, **args):
+            return app.perform(self.root, dict(action=action, path=path.name, **args), reads=reads)
+        self.assertTrue(call("write", text="short")["read_required"])
+        call("read", offset=app.PAGE)
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], 0)
+        call("read")
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], app.PAGE)
+        path.write_bytes(("à" * app.PAGE + "\r\ntail").encode())
+        call("read", offset=app.PAGE)
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], 0)
+        call("read")
+        call("read", offset=app.PAGE)
+        self.assertTrue(call("write", text="short")["ok"])
+        self.assertEqual(path.read_text(), "short")
+
+    def test_write_does_not_recreate_a_file_removed_after_a_read(self):
+        path = self.work / "notes"
+        path.write_text("old")
+        reads = {}
+        def call(action, **kwargs):
+            return app.file_tool(self.root, dict(action=action, path=path.name, **kwargs), {}, reads=reads)
+        call("read")
+        path.unlink()
+        self.assertTrue(call("write", text="old")["read_required"])
+        self.assertFalse(path.exists())
+        with self.assertRaises(FileNotFoundError):
+            call("read")
+        self.assertTrue(call("write", text="fresh")["ok"])
+
+    def test_edit_and_creation_preserve_a_competing_save_during_publication(self):
+        path = self.work / "config"
+        path.write_text("port=80")
+        publish = app.write_text
+        def update_first(*args):
+            path.write_text("port=80\nname=external")
+            return publish(*args)
+        with patch.object(app, "write_text", side_effect=update_first), self.assertRaisesRegex(ValueError, "changed"):
+            self.tool("edit", path.name, old="80", new="443")
+        self.assertEqual(path.read_text(), "port=80\nname=external")
+
+        fresh = self.work / "new"
+        link = os.link
+        def create_first(*args, **kwargs):
+            fresh.write_text("external")
+            return link(*args, **kwargs)
+        with patch.object(app.os, "link", side_effect=create_first), self.assertRaisesRegex(ValueError, "appeared"):
+            self.tool("write", fresh.name, text="localmodel")
+        self.assertEqual(fresh.read_text(), "external")
+        self.assertEqual(list(self.work.glob(".localmodel-*")), [])
+
+    def test_create_without_hard_links_still_respects_a_competing_file(self):
+        with patch.object(app.os, "link", side_effect=OSError(app.errno.EOPNOTSUPP, "unsupported")):
+            self.tool("write", "notes", text="winner")
+            with self.assertRaises(app.FileChanged):
+                app.write_text(self.root, "notes", "second writer", None)
+        self.assertEqual((self.work / "notes").read_text(), "winner")
+        self.assertEqual(list(self.work.glob(".localmodel-*")), [])
 
     def test_boundary_on_every_path(self):
         outside = Path(self.temp.name) / "outside"
@@ -837,6 +1607,213 @@ class LaunchTests(unittest.TestCase):
         with patch("sys.argv", ["localmodel", *args]), patch("builtins.input", side_effect=prompts):
             app.main()
 
+    def test_resume_flag_can_show_the_last_trace_with_the_backend_offline(self):
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            memory.record({"kind": "trace", "request": "previous task", "outcome": "answered", "events": [], "usage": {}})
+        with patch.object(app, "api", side_effect=AssertionError("unexpected backend request")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--resume", prompts=["/trace", "/exit"])
+        self.assertIn("Request: 'previous task'", out.getvalue())
+        self.pull.assert_not_called()
+
+    def test_interrupted_inference_keeps_the_prompt_and_does_not_replay_a_write(self):
+        calls = []
+        def server(endpoint, payload, *, base):
+            if len(payload["messages"]) == 1:
+                text = '{"answer":"ready"}'
+            else:
+                calls.append(payload)
+                if len(calls) == 2:
+                    raise app.InferenceInterrupted()
+                text = ('{"action":"write","path":"marker","text":"saved"}' if len(calls) == 1
+                        else '{"answer":"following the new request"}')
+            return {"choices": [{"message": {"content": text}}]}
+
+        with patch.object(app, "api", side_effect=server), patch.object(app, "perform", wraps=app.perform) as perform, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.launch(prompts=["/backend lmstudio", "/model test", "create marker", "/trace", "/exit"])
+            with app.session("latest") as memory:
+                self.assertEqual(memory.last_trace["outcome"], "interrupted")
+                self.assertEqual([e["action"] for e in memory.last_trace["events"]], ["write"])
+            self.launch("--resume", prompts=["leave the marker alone", "/exit"])
+        self.assertIn("Outcome: interrupted", output.getvalue())
+        self.assertEqual([c.args[1]["action"] for c in perform.call_args_list], ["write"])
+        self.assertEqual((self.work / "marker").read_text(), "saved")
+        self.assertIn("interrupted", str(calls[-1]["messages"]))
+        self.assertEqual(calls[-1]["messages"][-1]["content"], "leave the marker alone")
+
+    def test_ctrl_c_at_prompt_and_during_tool_keeps_session_without_replaying(self):
+        self.replies = iter([{"action": "mkdir", "path": "out"}, {"answer": "ready"}])
+        perform = app.perform
+        def stop_after_mkdir(root, call, **kwargs):
+            result = perform(root, call, **kwargs)
+            if call["action"] == "mkdir":
+                app.signal.raise_signal(app.signal.SIGINT)
+            return result
+
+        with patch.object(app.sys.stdin, "isatty", return_value=True), \
+                patch.object(app, "perform", side_effect=stop_after_mkdir) as dispatch:
+            self.launch("-m", self.model, prompts=[KeyboardInterrupt(), "create out", "/trace", "/exit"])
+            with app.session("latest") as memory:
+                self.assertEqual(memory.last_trace["outcome"], "interrupted")
+                step, = memory.last_trace["events"]
+                self.assertEqual((step["action"], step["path"]), ("mkdir", "out"))
+                self.assertIn("unconfirmed", step["error"])
+                self.assertIn("interrupted", memory.messages[-1]["content"])
+            self.launch("--resume", prompts=["wait for my next instruction", "/exit"])
+        self.assertEqual(dispatch.call_count, 1)
+        self.assertTrue((self.work / "out").is_dir())
+
+    def test_sigint_at_compaction_commit_keeps_live_and_resumed_history_in_sync(self):
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            for message in ("first" * 500, "second", "keep"):
+                memory.add("user", message)
+            fsync = os.fsync
+            def interrupt_after_flush(fd):
+                fsync(fd)
+                app.signal.raise_signal(app.signal.SIGINT)
+            with patch.object(os, "fsync", side_effect=interrupt_after_flush), \
+                    patch.object(app, "chat", return_value='{"answer":"summary"}') as inference, \
+                    self.assertRaises(KeyboardInterrupt):
+                memory.context(self.model, {"content": ""}, force=True)
+            inference.assert_called_once()
+            live = memory.summary, memory.messages.copy()
+        with app.session("latest") as restored:
+            self.assertEqual(live, (restored.summary, restored.messages))
+        self.assertEqual(live, ("summary", [{"role": "user", "content": "keep"}]))
+
+    def crash_after_journaled_tool(self, call, prompt):
+        before = set(app.session_paths(app.sessions_dir()))
+        pid = os.fork()
+        if pid == 0:
+            try:
+                add = app.Conversation.add
+                def interrupt(memory, role, content):
+                    if role == "user" and content.startswith("Tool result:"):
+                        os._exit(42)
+                    return add(memory, role, content)
+                self.replies = iter([call])
+                with patch.object(app.Conversation, "add", interrupt):
+                    self.launch("-m", self.model, prompts=[prompt])
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 42)
+        session_path, = set(app.session_paths(app.sessions_dir())) - before
+        return session_path.stem
+
+    def test_resume_recovers_a_journaled_write_after_the_process_died_before_its_tool_message(self):
+        first = self.work / "encoder.py"
+        second = self.work / "decoder.py"
+        self.crash_after_journaled_tool({"action": "write", "path": first.name, "text": "v2"},
+                                        "update encoder.py, then decoder.py")
+        self.assertEqual(first.read_text(), "v2")
+        first.write_text("v2 with a later change")
+        self.assertFalse(second.exists())
+        self.launch("--resume", prompts=["/trace", "/exit"])
+        self.replies = iter([{"action": "write", "path": second.name, "text": "v2"}, {"answer": "done"}])
+        self.launch("--resume", prompts=["continue", "/exit"])
+        previous = self.messages[1][:-1]
+        notes = [m for m in previous if m["content"].startswith("Last recorded file operation:")]
+        self.assertEqual(len(notes), 1)
+        self.assertIn(first.name, notes[0]["content"])
+        self.assertEqual(first.read_text(), "v2 with a later change")
+        self.assertEqual(second.read_text(), "v2")
+
+    def test_resume_delivers_completed_move_mkdir_and_delete_results_once(self):
+        for action in ("move", "mkdir", "delete"):
+            with self.subTest(action=action):
+                path = "from.txt" if action == "move" else action + "-target"
+                call = {"action": action, "path": path}
+                if action == "move":
+                    call["to"] = "renamed.txt"
+                if action != "mkdir":
+                    (self.work / path).write_text("user's data")
+                name = self.crash_after_journaled_tool(call, "Perform the requested " + action)
+                for _ in range(2):
+                    with app.session(name) as memory:
+                        notes = [m["content"] for m in memory.messages
+                                 if m["role"] == "user" and m["content"].startswith("Last recorded file operation:")]
+                        self.assertEqual(len(notes), 1)
+                        self.assertIn(action, notes[0])
+                        self.assertIn(repr(path), notes[0])
+                        if action == "move":
+                            self.assertIn(repr(call["to"]), notes[0])
+                self.assertEqual((self.work / path).exists(), action == "mkdir")
+                if action == "move":
+                    self.assertEqual((self.work / call["to"]).read_text(), "user's data")
+
+    def test_resume_does_not_report_failed_or_unconfirmed_edits_as_saved(self):
+        for steps in ([], [{"action": "write", "path": "encoder.py", "error": "stale read"}],
+                      [{"action": "move", "path": "old", "to": "new", "error": "file exists"}],
+                      [{"action": "move", "path": "old"}],
+                      [{"action": "submit", "path": "encoder.py", "changed": False}]):
+            with self.subTest(steps=steps):
+                with app.session() as memory:
+                    memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+                    memory.add("assistant", '{"action":"write","path":"encoder.py","text":"v2"}')
+                    memory.record({"kind": "trace", "partial": "step" if steps else "start", "request": "update",
+                                   "outcome": "completion unconfirmed", "events": steps, "usage": {}})
+                    name = memory.journal_path.stem
+                with app.session(name) as resumed:
+                    self.assertEqual(len(resumed.messages), 1)
+                    self.assertEqual(resumed.last_trace["outcome"], "completion unconfirmed")
+
+    def test_shell_flag_can_run_a_manual_command_with_the_backend_offline(self):
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check") as isolation, \
+                patch.object(app, "api", side_effect=AssertionError("unexpected backend request")):
+            self.launch("--shell", prompts=["/run printf ready > result", "/logs 1", "/exit"])
+        isolation.assert_called_once()
+        self.assertEqual((self.work / "result").read_text(), "ready")
+        self.pull.assert_not_called()
+
+    def test_shell_ask_grants_one_command_and_stops_on_the_next_denial(self):
+        command = "printf x >> count"
+        self.replies = iter([{"action": "shell", "command": command},
+                             {"action": "shell", "command": command, "approved": True, "user_command": True}])
+        prompts = iter(["/shell ask", "run the command twice", "yes", "n", "/trace", "/exit"])
+        with patch("sys.argv", ["localmodel", "-m", self.model]), \
+                patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                patch.object(app.sys.stdin, "isatty", return_value=True), \
+                patch.object(app.sys.stdout, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=lambda _: next(prompts)) as terminal:
+            app.main()
+        approvals = [c.args[0] for c in terminal.call_args_list if "Run once?" in c.args[0]]
+        self.assertEqual(len(approvals), 2)
+        self.assertTrue(all(ascii(command) in p for p in approvals))
+        self.assertEqual((self.work / "count").read_text(), "x")
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "shell command not approved")
+            events = memory.last_trace["events"]
+            self.assertEqual([e["decision"] for e in events if "decision" in e], ["approved", "denied"])
+            self.assertIn("not run", memory.messages[-1]["content"])
+        self.replies = iter([{"action": "shell", "command": command}, {"answer": "shell disabled"}])
+        self.launch("--resume", prompts=["try again", "/exit"])
+        self.assertIn("Shell tools require", self.messages[-1][-1]["content"])
+        self.assertEqual((self.work / "count").read_text(), "x")
+
+    def test_shell_ask_with_piped_input_preserves_the_next_manual_command(self):
+        self.replies = iter([{"action": "shell", "command": "touch forbidden"}])
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                patch.object(app.sys.stdin, "isatty", return_value=False):
+            self.launch("-m", self.model, prompts=["/shell ask", "try the model command",
+                                                   "/run printf manual > marker", "/exit"])
+        self.assertFalse((self.work / "forbidden").exists())
+        self.assertEqual((self.work / "marker").read_text(), "manual")
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "shell command not approved")
+            self.assertIn("no terminal", [e.get("decision") for e in memory.last_trace["events"]])
+
+    def test_shell_ask_can_be_switched_off_for_an_active_shell(self):
+        self.replies = iter([{"action": "shell", "command": "touch enabled"}, {"answer": "done"}])
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check") as check, \
+                patch.object(app.sys.stdin, "isatty", return_value=False):
+            self.launch("-m", self.model, prompts=["/shell ask", "/shell on", "run the command", "/exit"])
+        check.assert_called_once()
+        self.assertTrue((self.work / "enabled").exists())
+
     def test_first_pull_chat_and_cached_relaunch(self):
         self.replies = iter([{"action": "write", "path": "hello.txt", "text": "hi"},
                              {"action": "read", "path": "hello.txt"}, {"answer": "It says hi."}])
@@ -847,6 +1824,27 @@ class LaunchTests(unittest.TestCase):
         self.assertIn('"text": "hi"', self.messages[-1][-1]["content"])
         self.launch("--test-only")
         self.pull.assert_called_once()
+
+    def test_whole_file_write_rechecks_what_the_model_read(self):
+        path = self.work / "settings.txt"
+        path.write_text("limit=1\n")
+        def replies():
+            yield {"action": "read", "path": "./settings.txt"}
+            path.write_text("limit=1\nowner=alice\n")
+            yield {"action": "write", "path": path.name, "text": "limit=2\n"}
+            self.assertEqual(path.read_text(), "limit=1\nowner=alice\n")
+            result = json.loads(self.messages[-1][-1]["content"].removeprefix("Tool result: "))
+            self.assertTrue(result["read_required"])
+            yield result["suggested_read"]
+            yield {"action": "write", "path": path.name, "text": "limit=2\nowner=alice\n"}
+            yield {"answer": "done"}
+        self.replies = replies()
+        self.launch("--model", self.model, prompts=["raise the limit", "/exit"])
+        self.assertEqual(path.read_text(), "limit=2\nowner=alice\n")
+        self.replies = iter([{"action": "write", "path": path.name, "text": "limit=3\n"}, {"answer": "stopped"}])
+        self.launch("--resume", prompts=["update again", "/exit"])
+        self.assertIn('"read_required": true', self.messages[-1][-1]["content"])
+        self.assertEqual(path.read_text(), "limit=2\nowner=alice\n")
 
     def test_overview_supplies_evidence_before_first_answer_and_is_read_only(self):
         main = self.work / "main.py"
@@ -924,6 +1922,28 @@ class LaunchTests(unittest.TestCase):
         self.assertIn(f"next_offset={app.PAGE}", text)
         self.assertIn("prompt tokens 24, generated tokens 6, generation time 0.500s", text)
 
+    def test_abrupt_exit_recovers_completed_file_operations_without_replaying(self):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def responses():
+                    yield {"action": "write", "path": "answer.txt", "text": "saved"}
+                    yield {"action": "read", "path": "answer.txt"}
+                    os._exit(42)
+                self.replies = responses()
+                self.launch("--model", self.model, prompts=["Write and read answer.txt"])
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 42)
+        self.assertEqual((self.work / "answer.txt").read_text(), "saved")
+        (self.work / "answer.txt").write_text("edited between sessions")
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["request"], "Write and read answer.txt")
+            self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+            self.assertEqual([e["action"] for e in memory.last_trace["events"]], ["write", "read"])
+        self.assertEqual((self.work / "answer.txt").read_text(), "edited between sessions")
+
     def test_failed_request_keeps_partial_trace_on_resume(self):
         with self.assertRaisesRegex(app.LauncherError, "disconnected"), \
                 patch.object(app, "chat", side_effect=['{"action":"list","path":"."}', app.LauncherError("disconnected")]), \
@@ -936,19 +1956,158 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(memory.last_trace["events"], [{"action": "list", "path": "."}])
             self.assertEqual(memory.last_trace["outcome"], "failed: disconnected")
 
+    def test_empty_final_reply_reports_the_saved_write_at_the_prompt_and_on_resume(self):
+        (self.work / "other").write_text("keep")
+        replies = iter(['{"action":"write","path":"settings.txt","text":"limit=2\\n"}',
+                       '{"action":"write","path":"other","text":"overwrite"}', ""])
+        def server(endpoint, payload, *, base):
+            content = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+            return {"choices": [{"message": {"content": content}}]}
+        with patch.object(app, "api", side_effect=server), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch(prompts=["/backend lmstudio", "/model test", "save the limit", "/exit"])
+        self.assertEqual((self.work / "settings.txt").read_text(), "limit=2\n")
+        self.assertEqual((self.work / "other").read_text(), "keep")
+        self.assertIn("empty assistant message", out.getvalue())
+        self.assertIn("Last completed file write: 'settings.txt'", out.getvalue())
+        with app.session("latest") as memory:
+            self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
+            self.assertIn("Last completed file write", memory.messages[-1]["content"])
+
+    def test_empty_reply_after_write_gets_one_tool_free_report_and_resumes(self):
+        replies = iter(['{"action":"write","path":"limit.txt","text":"limit=2","checks":"fake green build"}',
+                        "", "Saved limit.txt. notes.txt is still pending."])
+        requests = []
+        def server(endpoint, payload, *, base):
+            if len(payload["messages"]) == 1:
+                return {"choices": [{"message": {"content": '{"answer":"ready"}'}}]}
+            requests.append(payload)
+            return {"choices": [{"message": {"content": next(replies)}, "finish_reason": "stop"}],
+                    "usage": {"completion_tokens": 7}}
+        with patch.object(app, "api", side_effect=server), patch.object(app, "perform", wraps=app.perform) as perform:
+            self.launch(prompts=["/backend lmstudio", "/model test", "write limit.txt and notes.txt", "/exit"])
+        self.assertEqual([c.args[1]["action"] for c in perform.call_args_list], ["write"])
+        self.assertEqual((self.work / "limit.txt").read_text(), "limit=2")
+        self.assertFalse((self.work / "notes.txt").exists())
+        self.assertEqual(len(requests), 3)
+        self.assertNotIn("response_format", requests[-1])
+        self.assertIn("limit=2", requests[-1]["messages"][-1]["content"])
+        self.assertNotIn("fake green build", requests[-1]["messages"][-1]["content"])
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+            self.assertEqual(memory.last_trace["usage"]["eval_count"], 21)
+            self.assertEqual(memory.last_trace["events"][-1]["reason"], "empty reply after write")
+            answer = json.loads(memory.messages[-1]["content"])["answer"]
+            self.assertIn("completion unconfirmed", answer.lower())
+            self.assertIn("notes.txt is still pending", answer)
+
+    def test_empty_reply_after_read_reuses_the_result_and_normal_tool_permissions(self):
+        path = self.work / "limit.txt"
+        path.write_text("limit=1")
+        replies = iter(['{"action":"read","path":"limit.txt"}', "", '{"action":"shell","command":"echo forbidden"}',
+                        '{"action":"edit","path":"limit.txt","old":"1","new":"2"}', '{"answer":"done"}'])
+        requests = []
+        def server(endpoint, payload, *, base):
+            if len(payload["messages"]) == 1:
+                return {"choices": [{"message": {"content": '{"answer":"ready"}'}}]}
+            requests.append(payload)
+            text = next(replies)
+            return {"choices": [{"message": {"content": text}, "finish_reason": "stop" if text else "length"}]}
+        with patch.object(app, "api", side_effect=server), patch.object(app, "perform", wraps=app.perform) as perform:
+            self.launch(prompts=["/backend lmstudio", "/model test", "raise the limit", "/exit"])
+        self.assertEqual([c.args[1]["action"] for c in perform.call_args_list], ["read", "edit"])
+        self.assertEqual(path.read_text(), "limit=2")
+        self.assertNotIn("response_format", requests[2])
+        self.assertIn("limit=1", requests[2]["messages"][-1]["content"])
+        self.assertIn("response_format", requests[3])
+        with app.session("latest") as memory:
+            trace = memory.last_trace
+            self.assertEqual(trace["outcome"], "answered")
+            self.assertEqual(trace["events"][1]["finish_reason"], "length")
+            self.assertIn("Shell tools require", trace["events"][2]["error"])
+
+    def test_only_one_empty_reply_after_read_is_retried_per_request(self):
+        path = self.work / "limit.txt"
+        path.write_text("limit=1")
+        read = '{"action":"read","path":"limit.txt"}'
+        replies = iter([read, "", read, ""])
+        def server(endpoint, payload, *, base):
+            text = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+            return {"choices": [{"message": {"content": text}}]}
+        with patch.object(app, "api", side_effect=server):
+            self.launch(prompts=["/backend lmstudio", "/model test", "read the limit", "/exit"])
+        with app.session("latest") as memory:
+            self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
+            self.assertEqual(sum(e.get("event") == "retry after read" for e in memory.last_trace["events"]), 1)
+
+    def test_tool_free_report_rejects_another_tool_or_empty_answer(self):
+        for index, report in enumerate(('{"action":"delete","path":"keep"}', '```json\n{"action":"delete","answer":"ok"}\n```',
+                                        '{"answer":"  "}', "")):
+            name = f"keep{index}"
+            replies = iter([json.dumps({"action": "write", "path": name, "text": "kept"}), "", report])
+            def server(endpoint, payload, *, base):
+                content = '{"answer":"ready"}' if len(payload["messages"]) == 1 else next(replies)
+                return {"choices": [{"message": {"content": content}}]}
+            with self.subTest(report=report), patch.object(app, "api", side_effect=server), \
+                    patch.object(app, "perform", wraps=app.perform) as perform:
+                existing = set(app.sessions_dir().glob("*.jsonl"))
+                self.launch(prompts=["/backend lmstudio", "/model test", "save the file", "/exit"])
+                self.assertIsNone(next(replies, None))
+                self.assertEqual(perform.call_count, 1)
+                self.assertEqual((self.work / name).read_text(), "kept")
+                created, = set(app.sessions_dir().glob("*.jsonl")) - existing
+                with app.session(created.stem) as memory:
+                    self.assertTrue(memory.last_trace["outcome"].startswith("failed:"))
+                    self.assertIn(name, memory.last_trace["outcome"])
+
+    def test_resume_after_process_dies_during_repair_check(self):
+        target = self.work / "limit.txt"
+        target.write_text("2\n")
+        request = '/repair --check "python3 check_limit.py" limit.txt raise the limit'
+        pid = os.fork()
+        if pid == 0:
+            try:
+                def check(call, wait):
+                    if target.read_text() == "4\n":
+                        os._exit(42)
+                    return {"state": "exited", "exit_code": 1, "output": "expected four, got two"}
+                with patch.object(app, "ShellSession") as shell:
+                    shell.return_value.action.side_effect = check
+                    self.replies = iter([{"edits": [{"start": 1, "end": 1, "text": "4"}]}])
+                    self.launch("--model", self.model, prompts=[request])
+            finally:
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 42)
+        self.assertEqual(target.read_text(), "4\n")
+        target.write_text("changed while offline\n")
+        with patch.object(app, "ShellSession", side_effect=AssertionError("check replayed on resume")):
+            self.replies = iter([{"answer": "ok"}])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.launch("--resume", prompts=["/trace", "what happened?", "/exit"])
+        self.assertIn("Outcome: completion unconfirmed", out.getvalue())
+        self.assertIn("repair check started path='limit.txt' stage='saved edit'", out.getvalue())
+        history = [m["content"] for m in self.messages[-1][1:-1]]
+        self.assertIn(request, history)
+        self.assertIn("expected four, got two", history[-2])
+        self.assertIn("saved edit", history[-1])
+        self.assertIn("pending", history[-1])
+        self.assertIn("no shell tool", self.messages[-1][0]["content"])
+        self.assertEqual(target.read_text(), "changed while offline\n")
+
     def test_compact_then_resume_keeps_transcript_and_restores_model(self):
-        self.replies = iter([{"answer": "Checking package paths."}, {"answer": "Remember the cobalt package."}])
+        self.replies = iter([{"answer": "Checking package paths."}])
         self.launch("--model", self.model, prompts=["Trace the cobalt package", "/compact", "/exit"])
         journal, = app.session_paths(app.sessions_dir())
         self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
         events = [json.loads(line) for line in journal.read_text().splitlines()]
-        self.assertEqual(events[1]["content"], "Trace the cobalt package")
+        first_user = next(event for event in events if event["kind"] == "message" and event["role"] == "user")
+        self.assertEqual(first_user["content"], "Trace the cobalt package")
         self.assertEqual(events[-1]["kind"], "compact")
         self.config.write_text("hf.co/another/model")
         self.replies = iter([{"answer": "Continuing."}])
         self.launch("--resume", journal.stem, prompts=["What's next?", "/exit"])
         messages = self.messages[-1]
-        self.assertIn("Remember the cobalt package.", str(messages))
+        self.assertIn("USER\nTrace the cobalt package", next(m["content"] for m in messages if "Working notes" in m["content"]))
         self.assertIn("previous session was restored", messages[0]["content"].lower())
         self.assertIn("no shell tool", messages[0]["content"])
         self.assertEqual(messages[-1]["content"], "What's next?")
@@ -979,6 +2138,26 @@ class LaunchTests(unittest.TestCase):
             self.launch("--resume")
         self.assertFalse(app.session_paths(app.sessions_dir()))
 
+    def test_empty_auto_compaction_keeps_excerpts_and_the_current_request_on_resume(self):
+        request = "Keep the existing command-line flags."
+        recent = "Tool result: updated config.py"
+        system = {"role": "system", "content": app.SYSTEM}
+        trace = []
+        with app.session() as memory:
+            memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+            memory.add("user", request)
+            for _ in range(6):
+                memory.add("assistant", "Read config.py. " + "long " * 900)
+            memory.add("user", recent)
+            with patch.object(app, "chat", side_effect=app.EmptyReply("length")):
+                messages = memory.context(self.model, system, active_prompt=request, trace=trace)
+            self.assertTrue(any(e.get("used_fallback") for e in trace))
+            self.assertIn(request, str(messages))
+            self.assertLessEqual(sum(len(m["content"].encode()) + 32 for m in messages), app.PROMPT_BYTES)
+        with app.session("latest") as resumed:
+            self.assertIn("config.py", resumed.summary)
+            self.assertEqual(resumed.messages[-1]["content"], recent)
+
     def test_session_listing_is_offline(self):
         with patch.object(app.shutil, "which", return_value=None):
             self.launch("--sessions")
@@ -1005,7 +2184,7 @@ class LaunchTests(unittest.TestCase):
 
     def test_compatible_server_tools_compaction_and_session_restore(self):
         calls = []
-        replies = iter(['{"action":"list","path":"."}', '{"answer":"done"}', '{"answer":"notes"}', '{"answer":"again"}'])
+        replies = iter(['{"action":"list","path":"."}', '{"answer":"done"}', '{"answer":"again"}'])
         def server(endpoint, payload=None, *, base):
             self.assertEqual(base, app.BACKENDS["lmstudio"])
             if endpoint == "models":
@@ -1169,6 +2348,20 @@ class ShellTests(unittest.TestCase):
         self.root = os.open(self.project, app.DIRECTORY)
         self.addCleanup(os.close, self.root)
 
+    def test_ctrl_c_stops_only_the_new_foreground_shell_job(self):
+        with contextlib.ExitStack() as stack:
+            if os.environ.get("LOCALMODEL_REQUIRE_SANDBOX_TEST") != "1":
+                stack.enter_context(patch.object(app, "sandbox_prefix", return_value=[]))
+                stack.enter_context(patch.object(app.ShellSession, "check"))
+            shell = stack.enter_context(contextlib.closing(app.ShellSession(self.root)))
+            run = {"action": "shell", "command": "sleep 60"}
+            background = shell.action(run, wait=0)["job"]
+            with patch.object(app.ShellJob, "result", side_effect=lambda *args: app.signal.raise_signal(app.signal.SIGINT)), \
+                    self.assertRaises(KeyboardInterrupt):
+                shell.action(run)
+            self.assertEqual(shell.action({"action": "poll", "job": background}, wait=0)["state"], "running")
+            self.assertTrue(shell.jobs[background + 1].done.is_set())
+
     def test_jobs_drain_bounded_output_and_stop_processes(self):
         with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):
             shell = app.ShellSession(self.root)
@@ -1189,6 +2382,20 @@ class ShellTests(unittest.TestCase):
             last = shell.action({"action": "shell", "command": "sleep 60"}, wait=0)
             shell.close()
             self.assertTrue(shell.jobs[last["job"]].done.is_set())
+
+    def test_shell_approval_escapes_controls_and_denies_incomplete_input(self):
+        command = "echo 'line one\nline two\x1b[2J'"
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"), \
+                contextlib.closing(app.ShellSession(self.root)) as shell, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(app.sys.stdin, "isatty", return_value=True), patch.object(app.sys.stdout, "isatty", return_value=True):
+            shell.ask = True
+            for answer in ("", "y extra", EOFError(), KeyboardInterrupt()):
+                with self.subTest(answer=answer), patch("builtins.input", side_effect=[answer]) as terminal:
+                    with self.assertRaises(app.ShellCommandNotApproved):
+                        shell.action({"action": "shell", "command": command})
+                    self.assertIn(ascii(command), terminal.call_args.args[0])
+                    self.assertNotIn("\x1b", terminal.call_args.args[0])
+                    self.assertFalse(shell.jobs)
 
     def test_real_sandbox(self):
         try:
@@ -1286,6 +2493,7 @@ class BenchmarkTests(unittest.TestCase):
             ("packing.py", "def boxes_needed(units, capacity): return 3", "held-out packing"),
         ):
             with self.subTest(path=path), patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "read", "path": path}),
                 json.dumps({"action": "write", "path": path, "text": replacement}),
                 '{"answer":"Fixed."}',
             ]):
@@ -1298,6 +2506,7 @@ class BenchmarkTests(unittest.TestCase):
                   "    if capacity == 3:\n        return units // capacity\n"
                   "    return (units + capacity - 1) // capacity\n")
         with patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "read", "path": "packing.py"}),
                 json.dumps({"action": "write", "path": "packing.py", "text": source}), '{"answer":"Done."}']):
             trial = app.bench_trial("model", "repair-test", 1)
         self.assertFalse(trial["passed"])
