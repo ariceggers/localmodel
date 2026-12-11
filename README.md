@@ -141,7 +141,7 @@ for a `/repair` target up to 8 kibibytes, the model can submit several numbered 
 
 before reporting a saved repair, localmodel compares the target on disk with the contents its file tools wrote. if another writer replaced the file, `/trace` reports `completion unconfirmed`. if the file returned to its starting contents, it reports `unchanged`.
 
-on the named target, an exact edit that would copy surrounding lines already present asks for a wider match. a deliberate repeat can include the whole original block in `old`. localmodel checks python syntax before saving a `.py` repair.
+on the named target, an exact edit that would copy surrounding lines already present asks for a wider match. a deliberate repeat can include the whole original block in `old`. localmodel checks python syntax before saving a `.py` repair. it also rejects a newly introduced read of an unassigned local that it can identify before the first branch in a function. if a retry on the enclosing function produces no usable edit, the trace records the repair as `unverified`. use `/repair --check` to test the behavior on disk.
 
 - `/overview` reads excerpts from up to six project files before requesting an explanation. the terminal shows which files it opened.
 - `/prompt` prints the system message for the current chat, including the active tool instructions and any resume reminder.

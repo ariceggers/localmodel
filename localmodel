@@ -29,11 +29,13 @@ import codecs
 from collections import Counter
 from contextlib import closing, contextmanager, ExitStack
 import csv
+import dis
 import errno
 from dataclasses import dataclass
 import fcntl
 import hashlib
 import http.client
+import inspect
 import io
 import json
 import os
@@ -53,6 +55,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import types
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
@@ -774,6 +777,10 @@ class RepeatedSyntaxError(LauncherError):
     """The same proposed file failed the Python compiler three times."""
 
 
+class UnboundLocalEdit(ValueError):
+    """The proposed Python code introduces a local read before its assignment."""
+
+
 class RepairConflict(LauncherError):
     """The named target no longer matches the last confirmed file contents."""
 
@@ -989,6 +996,38 @@ def page_offset(call):
     return offset
 
 
+def unbound_entry_reads(code, scope=()):
+    """Find local reads before a binding in the straight-line entry to a function."""
+    for child in code.co_consts:
+        if not isinstance(child, types.CodeType):
+            continue
+        name = (*scope, child.co_name)
+        yield from unbound_entry_reads(child, name)
+        if not child.co_flags & inspect.CO_OPTIMIZED or getattr(child, "co_exceptiontable", b""):
+            continue
+        flags = child.co_flags
+        argc = child.co_argcount + child.co_kwonlyargcount
+        argc += bool(flags & inspect.CO_VARARGS) + bool(flags & inspect.CO_VARKEYWORDS)
+        bound = set(child.co_varnames[:argc])
+        jumps = getattr(dis, "hasjump", None)
+        if jumps is None:
+            jumps = (*dis.hasjabs, *dis.hasjrel)
+        for op in dis.get_instructions(child):
+            if op.is_jump_target or op.opcode in jumps or op.opname.startswith("SETUP_"):
+                break
+            if op.opname in ("LOAD_FAST", "LOAD_FAST_CHECK") and op.argval not in bound:
+                yield ".".join(name), op.argval
+                break
+            if op.opname == "STORE_FAST":
+                bound.add(op.argval)
+            elif op.opname.count("FAST") > 1:
+                # Newer CPython versions fuse adjacent operations. Treat both slots as
+                # potentially bound, so an unfamiliar encoding cannot cause a rejection.
+                if not isinstance(op.argval, tuple) or not all(isinstance(slot, str) for slot in op.argval):
+                    break
+                bound.update(op.argval)
+
+
 def perform(root, call, *, repair=None, reads=None, preview=None):
     action = call["action"]
     if action == "overview":
@@ -1062,7 +1101,7 @@ def perform(root, call, *, repair=None, reads=None, preview=None):
                         "Use different replacement text or explain why no change is needed."}
             if repair is not None and name.endswith(".py"):
                 try:
-                    compile(candidate, path, "exec", dont_inherit=True)
+                    code = compile(candidate, path, "exec", dont_inherit=True)
                 except SyntaxError as exc:
                     repair.note_rejection(candidate, "invalid Python")
                     line = (exc.text or "").strip()[:240]
@@ -1070,6 +1109,22 @@ def perform(root, call, *, repair=None, reads=None, preview=None):
                                      f"Proposed line: {line}") from exc
                 except (RecursionError, OverflowError, ValueError) as exc:
                     raise ValueError(f"No change saved. Python syntax check failed: {exc}") from exc
+                early_reads = set(unbound_entry_reads(code))
+                if early_reads and original is not None:
+                    if contents is None:  # A full write normally needs only the old digest.
+                        with open_text(fd, name) as file:
+                            contents = file.read()
+                    try:
+                        before = compile(contents, path, "exec", dont_inherit=True)
+                    except (SyntaxError, ValueError, OverflowError, RecursionError):
+                        pass
+                    else:
+                        early_reads.difference_update(unbound_entry_reads(before))
+                if early_reads:
+                    function, variable = sorted(early_reads)[0]
+                    repair.note_rejection(candidate, "unbound local")
+                    raise UnboundLocalEdit(f"No change saved. {function} reads local variable {variable!r} "
+                                           "before its first assignment.")
             write_text(fd, name, candidate, original)
             if action == "write" and reads is not None:
                 record_read(reads, key, 0, candidate, None)
@@ -1893,6 +1948,7 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     read_source = None
     offer_source = repair is not None and not read_only
     retry_submission = True
+    retried_unbound = False
     for _ in range(TURN_LIMIT):
         messages = memory.context(model, system, usage=usage, active_prompt=prompt, trace=trace)
         if offer_source:
@@ -2022,12 +2078,33 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                     print(terminal_text(f"  Tool error: {result['error']}"))
                 if read_only:
                     evidence[key] = excerpt(json.dumps(result, ensure_ascii=False), 1500)
-        except RepeatedSyntaxError as exc:
+        except (RepeatedSyntaxError, UnboundLocalEdit) as exc:
             if trace is not None:
                 trace.append(tool_event(call, {"error": str(exc)}))
-            if call.get("action") != "edit" or not isinstance(call.get("old"), str):
-                raise
-            recovered = recover_syntax_edit(model, root, repair, call["old"], prompt, exc, usage, trace)
+            syntax_error = isinstance(exc, RepeatedSyntaxError)
+            recovered = None
+            if (syntax_error or not retried_unbound) and call.get("action") == "edit" and isinstance(call.get("old"), str):
+                diagnostic = (f"{exc} {exc.__context__}" if syntax_error else str(exc))
+                if not syntax_error:
+                    retried_unbound = True
+                recovered = recover_python_edit(model, root, repair, call, prompt, diagnostic, usage, trace,
+                                                "syntax recovery" if syntax_error else "unbound local recovery")
+                if not syntax_error and recovered is False:
+                    changed = repair.confirm_change(root, original)
+                    state = "Earlier edits are still on disk." if changed else "The target is unchanged."
+                    answer = f"Repair unverified for {repair.path!r}. {exc} The function retry produced no usable edit. {state}"
+                    if trace is not None:
+                        trace.append({"event": "repair unverified", "path": repair.path, "reason": str(exc)})
+                    memory.add("assistant", json.dumps({"answer": answer}))
+                    print(terminal_text(answer))
+                    return answer
+            if not syntax_error:
+                note = (f"Saved a corrected edit to {recovered} in {repair.path!r}. "
+                        "Check the remaining requirements of the original request." if recovered else str(exc))
+                memory.add("user", "Tool result: " + note)
+                print(terminal_text(note), flush=True)
+                offer_source = True
+                continue
             if not recovered or not repair.confirm_change(root, original):
                 raise
             answer = f"Saved a syntax-checked repair to {repair.path!r}."
@@ -2116,22 +2193,25 @@ def checked_symbols(path, regions, diagnostic, check_source=""):
     return matches
 
 
+def python_regions(source):
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    functions = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            functions.extend((node.name + "." + child.name, child) for child in node.body
+                             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append((node.name, node))
+    return [(name, node.lineno, node.end_lineno) for name, node in functions]
+
+
 def repair_regions(path, source, request, diagnostic, previous=(), *, check_source=""):
     """Use named Python definitions when the request or a traceback identifies them."""
-    lines = list(io.StringIO(source, newline=""))
     if path.endswith(".py"):
-        try:
-            tree = ast.parse(source)
-        except (SyntaxError, ValueError, RecursionError):
-            tree = None
-        functions = []
-        for node in tree.body if tree else ():
-            if isinstance(node, ast.ClassDef):
-                functions.extend((node.name + "." + child.name, child) for child in node.body
-                                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)))
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                functions.append((node.name, node))
-        regions = [(name, node.lineno, node.end_lineno) for name, node in functions]
+        regions = python_regions(source)
         implicated = checked_symbols(path, regions, diagnostic)
         selected = [(name, start, end) for name, start, end in regions if name in previous or name in implicated
                     or re.search(r"(?<!\w)" + re.escape(name) + r"s?(?!\w)", request, re.I)]
@@ -2140,13 +2220,14 @@ def repair_regions(path, source, request, diagnostic, previous=(), *, check_sour
             selected = [region for region in regions if region[0] in called]
         if selected and len(selected) <= 4:
             return sorted(selected, key=lambda row: row[1])
-    return [(None, 1, len(lines))]
+    return [(None, 1, sum(1 for _ in io.StringIO(source, newline="")))]
 
 
 def scoped_request(request, selected, regions):
-    if not selected or len(regions) < 2:
+    # Multiline requests may contain source, literal whitespace, or a pasted traceback.
+    if not selected or len(regions) < 2 or "\n" in request or "\r" in request:
         return request
-    clauses = re.split(r"(?<=[.!?])\s+|\n+", request)
+    clauses = re.split(r"(?<=[.!?])[ \t]+", request)
     kept = []
     for clause in clauses:
         named = {name for name, _, _ in regions if name and
@@ -2168,12 +2249,12 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
         system = instruction + "\nReturn only the complete corrected Python function, starting with its definition."
         shown = block
     elif name:
-        system = (instruction + '\nReturn JSON {"edits":[{"before":"exact existing line","code":"code to insert"}]}. '
-                  'Use exactly one of "before", "after", or "replace" to identify a unique line of existing source. '
+        system = (instruction + '\nReturn JSON {"edits":[{"before":N,"code":"code to insert"}]}. '
+                  'Use exactly one of "before", "after", or "replace" with a displayed line number. '
                   "Write new code relative to that line, starting at column zero. The editor supplies the outer "
                   "indentation. Indent the body of any new if, loop, or definition. Make the smallest change "
                   "that satisfies this definition's requirements. Use an empty array if it already meets them.")
-        shown = block
+        shown = "".join(f"{n}|{line}" for n, line in enumerate(lines[start - 1:end], start))
     else:
         system = (instruction + '\nReturn JSON {"edits":[{"start":N,"end":N,"text":"replacement"}]}. '
                   "Use the shown inclusive line numbers, sorted without overlap. Copy indentation. "
@@ -2204,19 +2285,28 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
         edits = proposal.get("edits") if isinstance(proposal, dict) else None
         if not isinstance(edits, list):
             raise ValueError("Supply a list of exact source replacements.")
-        code_lines = normalize_newlines(block).split("\n")
+        code_lines = [line.rstrip("\r\n") for line in lines[start - 1:end]]
         changes = {}
         for edit in edits:
             if not isinstance(edit, dict) or not isinstance(edit.get("code"), str):
                 raise ValueError("Supply a source line and the code to insert or replace.")
             modes = [key for key in ("before", "after", "replace") if key in edit]
-            if len(modes) != 1 or not isinstance(edit[modes[0]], str) or not edit[modes[0]].strip():
-                raise ValueError("Choose one unique source line with before, after, or replace.")
+            if len(modes) != 1:
+                raise ValueError("Choose one source line with before, after, or replace.")
             mode, = modes
-            matches = [i for i, line in enumerate(code_lines) if line.strip() == edit[mode].strip()]
-            if len(matches) != 1 or matches[0] in changes:
-                raise ValueError(f"Choose an exact, unique line from {name}, once per proposal.")
-            i, = matches
+            anchor = edit[mode]
+            if type(anchor) is int and start <= anchor <= end:
+                i = anchor - start
+            elif isinstance(anchor, str) and anchor.strip():
+                matches = [i for i, line in enumerate(code_lines) if line.strip() == anchor.strip()]
+                if len(matches) != 1:
+                    raise ValueError(f"Anchor {excerpt(anchor, 100)!r} matches {len(matches)} lines in {name}. "
+                                     f"Choose a displayed line number from {start} to {end}.")
+                i, = matches
+            else:
+                raise ValueError(f"Choose a displayed line number from {start} to {end} for {name}.")
+            if i in changes:
+                raise ValueError(f"Combine edits to line {i + start} into one replacement.")
             line = code_lines[i]
             indent = line[:len(line) - len(line.lstrip())]
             insertion = normalize_newlines(edit["code"])
@@ -2227,16 +2317,22 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
             elif mode == "after":
                 added.insert(0, line)
             changes[i] = added
+        changes = {i: added for i, added in changes.items() if added != [code_lines[i]]}
         for i in sorted(changes, reverse=True):
             code_lines[i:i + 1] = changes[i]
         code = "\n".join(code_lines)
-        if not edits:
+        if not changes:
             return []
     if name:
         nodes = ast.parse(textwrap.dedent(code)).body
         if (len(nodes) != 1 or not isinstance(nodes[0], (ast.FunctionDef, ast.AsyncFunctionDef))
                 or nodes[0].name != name.split(".")[-1] or nodes[0].decorator_list):
             raise ValueError(f"Return just the definition of {name}.")
+        if not short_function:
+            return [{"start": start + i, "end": start + i, "text": "\n".join(changes[i])}
+                    for i in sorted(changes)]
+        if normalize_newlines(block).removesuffix("\n") == normalize_newlines(code).removesuffix("\n"):
+            return []
         return [{"start": start, "end": end, "text": code}]
     proposal = json.loads(reply)
     edits = proposal.get("edits") if isinstance(proposal, dict) else None
@@ -2246,29 +2342,34 @@ def propose_region(model, path, lines, name, start, end, request, diagnostic, gu
     return edits
 
 
-def recover_syntax_edit(model, root, repair, old, request, error, usage, trace):
-    """Switch once to a scoped edit using the unique source location of the rejected edit."""
+def recover_python_edit(model, root, repair, call, request, diagnostic, usage, trace, event):
+    """Retry the enclosing definition against the exact source that is still on disk."""
+    old = call["old"]
     with parent_fd(root, repair.path) as (fd, name), open_text(fd, name) as file:
         source = file.read(65537)
     if len(source) > 65536 or not old or source.count(old) != 1:
-        return False
+        return None
     lines = list(io.StringIO(source, newline=""))
-    line = len(re.findall(r"\r\n|\r|\n", source[:source.index(old)])) + 1
-    regions = repair_regions(repair.path, source, request, "")
-    selected = next(((name, start, end) for name, start, end in regions if start <= line <= end), None)
+    position = source.index(old)
+    line = len(re.findall(r"\r\n|\r|\n", source[:position])) + 1
+    last = len(re.findall(r"\r\n|\r|\n", source[:position + len(old) - 1])) + 1
+    regions = python_regions(source)
+    selected = next(((name, start, end) for name, start, end in regions if start <= line <= last <= end), None)
     if selected is None:
-        return False
+        return None
     name, start, end = selected
-    diagnostic = "Three identical edits failed the Python compiler. The last compiler message was: " + str(error.__context__)
     if trace is not None:
-        trace.append({"event": "syntax recovery", "path": repair.path, "line": line, "symbol": name})
+        trace.append({"event": event, "path": repair.path, "line": line, "symbol": name})
+    diagnostic += ("\nRejected exact edit (never written):\n" + json.dumps(
+        {key: excerpt(call[key], 600) for key in ("old", "new")}, ensure_ascii=False)
+        + "\nThe source below is the saved version. Fix the requested behavior in that version.")
     try:
         edits = propose_region(model, repair.path, lines, name, start, end, scoped_request(request, name, regions),
                                diagnostic, project_instructions(root), usage)
         if not edits:
             return False
         if repair.expected_digest is not None and hashlib.sha256(source.encode()).digest() != repair.expected_digest:
-            raise LauncherError("The target changed before the syntax recovery edit.")
+            raise RepairConflict("The target changed before the recovery edit.")
         target = RepairTarget(repair.path, expected_digest=repair.expected_digest)
         target.submit_source = source
         call = {"action": "submit", "path": repair.path, "edits": edits}
@@ -2276,10 +2377,10 @@ def recover_syntax_edit(model, root, repair, old, request, error, usage, trace):
         repair.expected_digest = target.expected_digest
         if trace is not None:
             trace.append(tool_event(call, result))
-        return bool(result.get("changed"))
+        return name if result.get("changed") else None
     except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
         if trace is not None:
-            trace.append({"event": "syntax recovery rejected", "error": excerpt(str(exc), 400)})
+            trace.append({"event": event + " rejected", "error": excerpt(str(exc), 400)})
         return False
 
 
@@ -2377,7 +2478,7 @@ def checked_repair(model, root, memory, path, request, check, trace, usage, *, c
                         edits = None
                         break
                     edits.extend(region)
-                    if name:
+                    if name and region:
                         proposed.add(name)
             if edits is None:
                 accepted.clear()
@@ -2436,6 +2537,8 @@ def turn_outcome(answer, events):
     if answer is None:
         return "turn limit reached"
     last_event = events[-1].get("event") if events else None
+    if last_event == "repair unverified":
+        return "unverified"
     if last_event == "repair unchanged":
         return "unchanged"
     if last_event == "report requested":

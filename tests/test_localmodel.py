@@ -260,6 +260,64 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(memory.last_trace["outcome"], "answered")
         self.assertIn("syntax recovery", [e.get("event") for e in memory.last_trace["events"]])
 
+    def test_unbound_edit_recovers_an_unnamed_function_and_continues_the_request(self):
+        path = self.work / "cart.py"
+        path.write_text("def total(n):\n    value = n\n    tax = 3\n    return value + tax\n")
+        bad = {"action": "edit", "path": path.name, "old": "value = n", "new": "value = n + tax"}
+        fixed = "def total(n):\n    tax = 3\n    return n * 2 + tax"
+        replies = [json.dumps(bad), fixed, '{"action":"write","path":"note.txt","text":"doubled"}', '{"answer":"done"}']
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=replies) as chat:
+            app.workspace_request("model", self.root, None, memory, "/repair cart.py double the price and write note.txt")
+        self.assertIn('"new": "value = n + tax"', chat.call_args_list[1].args[1][-1]["content"])
+        self.assertEqual(path.read_text(), fixed + "\n")
+        self.assertEqual((self.work / "note.txt").read_text(), "doubled")
+        self.assertIn("unbound local recovery", [e.get("event") for e in memory.last_trace["events"]])
+
+    def test_unchanged_function_retry_stops_and_records_the_failure(self):
+        path = self.work / "cart.py"
+        source = "def total(n):\n    value = n\n    tax = 3\n    return value + tax\n"
+        path.write_text(source)
+        bad = {"action": "edit", "path": path.name, "old": "value = n", "new": "value = n + tax"}
+        memory = app.Conversation()
+        with patch.object(app, "chat", side_effect=[json.dumps(bad), source]) as chat:
+            app.workspace_request("model", self.root, None, memory, "/repair cart.py double the price")
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(path.read_text(), source)
+        self.assertEqual(memory.last_trace["outcome"], "unverified")
+        self.assertIn("The target is unchanged.", memory.messages[-1]["content"])
+
+    def test_numbered_repair_changes_only_the_selected_duplicate_line(self):
+        path = self.work / "labels.py"
+        original = b"class Labels:\r\n    def label(self, old):\n        if old:\r\n            return 1\n        return 1"
+        path.write_bytes(original)
+        expected = original[:-1] + b"2"
+        replies = ['{"edits":[{"replace":"return 1","code":"return 2"}]}', "Choose the final return.",
+                   '{"edits":[{"replace":5,"code":"return 2"}]}']
+        trace = []
+        with patch.object(app, "chat", side_effect=replies) as chat:
+            outcome = app.checked_repair("model", self.root, app.Conversation(), path.name, "Fix Labels.label",
+                                         lambda: (path.read_bytes() == expected, "label is wrong"), trace, {})
+        self.assertEqual(outcome, "verified")
+        self.assertEqual(path.read_bytes(), expected)
+        self.assertIn("5|        return 1", chat.call_args_list[-1].args[1][-1]["content"])
+        self.assertTrue(any("matches 2 lines" in event.get("error", "") for event in trace))
+
+    def test_revisits_unchanged_region_after_partial_checked_repair(self):
+        path = self.work / "sample.py"
+        original = "def one():\n    return 1\n\nclass Two:\n    def value(self):\n        return 2\n"
+        path.write_text(original)
+        same = "def one():\n    return 1"
+        replies = [same, '{"edits":[{"replace":6,"code":"return 3"}]}',
+                   "Update one.", same.replace("1", "4"), "Update the method.", '{"edits":[]}']
+        trace = []
+        check = lambda: ("return 4" in path.read_text(), "Two.value() failed")
+        with patch.object(app, "chat", side_effect=replies):
+            outcome = app.checked_repair("model", self.root, app.Conversation(), path.name,
+                                         "fix one and Two.value", check, trace, {}, check_source="Two.value()")
+        self.assertEqual(outcome, "verified")
+        self.assertEqual(path.read_text(), original.replace("return 1", "return 4").replace("return 2", "return 3"))
+
     def test_checked_repair_runs_the_quoted_command_on_each_saved_candidate(self):
         path = self.work / "small file.py"
         path.write_text("def value():\n    return 2\n")
@@ -441,6 +499,14 @@ class ReviewTests(unittest.TestCase):
         self.assertNotIn("reject negative", observed[0])
         self.assertNotIn("assert total", observed[1])
         self.assertIn(b"        if n < 0:\r\n            raise ValueError(n)\r\n", source.read_bytes())
+
+    def test_scoped_request_preserves_pasted_examples_and_tracebacks(self):
+        regions = [("encode", 1, 4), ("decode", 6, 9)]
+        example = ("Fix encode. Also check decode.\n\n"
+                   "for value in inputs:\n    assert decode(encode(value)) == value\n"
+                   "AssertionError: round-trip failed.  \n")
+        for name, _, _ in regions:
+            self.assertEqual(app.scoped_request(example, name, regions), example)
 
     def test_checked_method_repair_preserves_separators_inside_string_literals(self):
         path = self.work / "label.py"
@@ -780,6 +846,36 @@ class ReviewTests(unittest.TestCase):
                 self.assertTrue(edit("header", "header" + eol + "line")["changed"])
                 path.write_bytes(source.encode())
                 self.assertTrue(edit("line two", "line two" + eol + eol)["changed"])
+
+    def test_repair_rejects_new_unbound_locals_across_edit_write_and_submit(self):
+        path = self.work / "price.py"
+        source = "def price(n):\n    total = n * 2\n    fee = 3\n    return total + fee\n"
+        bad = source.replace("n * 2", "n + fee")
+        path.write_text(source)
+        info = path.stat()
+        for call in ({"action": "edit", "old": "n * 2", "new": "n + fee"},
+                     {"action": "write", "text": bad},
+                     {"action": "submit", "edits": [{"start": 2, "end": 2, "text": "    total = n + fee"}]}):
+            with self.subTest(action=call["action"]):
+                repair = app.RepairTarget(path.name)
+                repair.submit_source = source
+                reads = {}
+                app.perform(self.root, {"action": "read", "path": path.name}, reads=reads)
+                with self.assertRaisesRegex(ValueError, "price reads local variable 'fee' before"):
+                    app.perform(self.root, {**call, "path": path.name}, repair=repair, reads=reads)
+                self.assertEqual(path.read_text(), source)
+                self.assertEqual(path.stat().st_ino, info.st_ino)
+        # A pre-existing defect elsewhere in the file must still allow a separate repair.
+        path.write_text(bad + "\ndef scale(*args, **kw):\n    return args[0] * kw['factor']\n")
+        result = app.perform(self.root, {"action": "edit", "path": path.name, "old": "args[0]", "new": "sum(args)"},
+                             repair=app.RepairTarget(path.name))
+        self.assertTrue(result["changed"])
+
+    def test_local_read_guard_leaves_conditional_bindings_and_handled_errors_to_runtime_checks(self):
+        source = ("def optional(flag):\n    if flag:\n        variable = 1\n        return variable\n"
+                  "def handled():\n    try:\n        return item\n    except UnboundLocalError:\n        item = 1\n"
+                  "def variadic(x, /, *args, opt=1, **kw):\n    return x, args, opt, kw\n")
+        self.assertEqual(list(app.unbound_entry_reads(compile(source, "sample.py", "exec"))), [])
 
     def test_named_repair_rejects_invalid_python_and_stale_line_edits(self):
         source = self.work / "focus.py"
