@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Benchmark grader v3 checks the final workspace for unexpected entries, removals, type changes, and permission changes.
+- Benchmark reports identify the code and inputs used. A trial error keeps its trace and allows the next task to run. Ctrl+C checkpoints the interrupted trial before exiting.
+
 ## v0.3.5
 
 - Give small named repairs a numbered copy of the target when the prompt budget permits. The model can submit ordered line replacements in one atomic write after source and syntax checks.

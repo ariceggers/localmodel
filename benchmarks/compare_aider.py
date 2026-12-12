@@ -28,6 +28,7 @@ SCRIPT = Path(__file__).resolve()
 loader = importlib.machinery.SourceFileLoader("localmodel", str(ROOT / "localmodel"))
 app = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(app)
+SOURCE_SHA256 = {"localmodel": app.LAUNCHER_SHA256, "compare_aider.py": hashlib.sha256(SCRIPT.read_bytes()).hexdigest()}
 
 
 @dataclass(frozen=True)
@@ -166,7 +167,7 @@ def local_worker(model, trace_path, timeout):
                 outcome = "unchanged"
         except (app.LauncherError, OSError) as exc:
             outcome = f"failed: {exc}"
-        record = json.dumps({"outcome": outcome, "events": trace, "usage": usage})
+        record = json.dumps({"outcome": outcome, "events": trace, "usage": usage, "source_sha256": SOURCE_SHA256})
         app.save_text(trace_path, record + "\n")
         print(record)
         return 0 if outcome in ("answered", "unchanged") else 1
@@ -242,9 +243,14 @@ def trial(issue, baseline, tests, tool, model, aider, result_dir, timeout, initi
                        "--no-check-update", "--no-analytics", "--no-show-model-warnings", "--yes-always",
                        "--message", prompt, "focus.py"]
         result = invoke(command, project, env, prompt if tool == "localmodel" else "", log, timeout)
-        result.update(tool=tool, issue=issue.name, interventions=0, changed=None)
+        result.update(tool=tool, issue=issue.name, interventions=0, changed=None,
+                      prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                      initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
+                      tests_sha256=hashlib.sha256(tests.encode()).hexdigest())
         if tool == "localmodel" and trace_path.exists():
             worker = json.loads(trace_path.read_text())
+            if worker.get("source_sha256") != SOURCE_SHA256:
+                raise RuntimeError(f"The benchmark worker loaded different code. See {trace_path}.")
             result["outcome"] = worker["outcome"]
             result["numbered_source"] = any(e.get("event") == "numbered source" for e in worker["events"])
             result["submitted_ranges"] = sum(e.get("ranges", 0) for e in worker["events"] if e.get("action") == "submit")
@@ -282,8 +288,7 @@ def compare_case(issue, tool, model, aider, output, timeout, pair_numbers, repor
         entry, draft, submitted = trial(issue, source, tests, tool, model, aider, output / folder, timeout, initial, revision)
         entry.update(base_commit=parent, reference_commit=issue.fix)
         if pair is not None:
-            entry.update(pair=pair, condition=condition, initial_sha256=hashlib.sha256(initial.encode()).hexdigest(),
-                         public_passed=None)
+            entry.update(pair=pair, condition=condition, public_passed=None)
             if draft is not None:
                 (output / folder / "focus.py").write_text(draft, encoding="utf-8")
             if submitted is not None:
@@ -390,6 +395,8 @@ def main():
     report = {"model": model, "digest": server_model["digest"], "model_details": server_model.get("details"),
               "gpu_allocation": gpu, "nvidia": app.nvidia_inventory(), "ollama": app.api("version")["version"],
               "localmodel": app.VERSION, "aider": aid_version, "suite_commit": git("rev-parse", "HEAD").strip(),
+              "source_sha256": SOURCE_SHA256,
+              "suite_code_modified": bool(git("status", "--porcelain", "--", "localmodel", "benchmarks/compare_aider.py")),
               "tools": clients, "context_tokens": app.CONTEXT, "timeout_seconds": args.timeout, "trials": []}
     output.mkdir(parents=True)
     report_file = output / "report.json"
