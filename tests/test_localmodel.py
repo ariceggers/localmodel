@@ -1113,6 +1113,55 @@ class LaunchTests(unittest.TestCase):
             self.assertIn('"error"', self.messages[-1][-1]["content"])
             self.assertFalse((self.work / "unwanted").exists())
 
+    def test_premature_diagnosis_can_continue_to_a_verified_repair(self):
+        entry = self.work / "main.py"
+        entry.write_text("raise SystemExit(1)\n")
+        command = {"action": "shell", "command": "python3 main.py"}
+        self.replies = iter([command, {"answer": "The program exits with an error."},
+                             {"action": "read", "path": "main.py"},
+                             {"action": "edit", "path": "main.py", "old": "Exit(1)", "new": "Exit(0)"},
+                             command, {"answer": "The check passed on the rerun."}])
+        prompt = "Run main.py, correct the exit status, and check again."
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):
+            self.launch("--model", self.model, "--shell", prompts=[prompt, "/exit"])
+        self.assertEqual(entry.read_text(), "raise SystemExit(0)\n")
+        self.assertIn(prompt, self.messages[3][-1]["content"])
+        self.assertIn(prompt, self.messages[4][-1]["content"])
+        self.assertNotIn(prompt, self.messages[-1][-1]["content"])
+        with app.session("latest") as memory:
+            events = memory.last_trace["events"]
+            self.assertEqual([e["exit_code"] for e in events if "action" in e and "exit_code" in e], [1, 0])
+            self.assertEqual(sum(e.get("event") == "shell follow-up" for e in events), 1)
+            for message in memory.messages:
+                if message["content"].startswith("Tool result: "):
+                    json.loads(message["content"].removeprefix("Tool result: "))
+
+    def test_diagnostic_after_failed_poll_finishes_without_edit_or_retry_loop(self):
+        prompt = "Report the exit status only. Leave all files unchanged."
+        self.replies = iter([{"action": "shell", "command": "exit 7"}, {"action": "poll", "job": 1},
+                             {"answer": "Exit 7."}, {"answer": "Exit 7."}])
+        results = [{"job": 1, "state": "running", "output": ""},
+                   {"job": 1, "state": "exited", "output": "", "exit_code": 7}]
+        with patch.object(app.ShellSession, "action", side_effect=results) as action, \
+                patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):
+            self.launch("--model", self.model, "--shell", prompts=[prompt, "/exit"])
+        self.assertEqual(action.call_count, 2)
+        self.assertEqual(len(self.messages), 5)
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "answered")
+            answer = json.loads(memory.messages[-1]["content"])["answer"]
+            self.assertIn("code 7 (job 1)", answer)
+            self.assertIn("Exit 7.", answer)
+
+    def test_final_allowed_answer_retains_the_exit_code(self):
+        self.replies = iter([{"action": "shell", "command": "exit 2"}, {"answer": "Everything passed."}])
+        with patch.object(app, "TURN_LIMIT", 2), patch.object(app, "sandbox_prefix", return_value=[]), \
+                patch.object(app.ShellSession, "check"):
+            self.launch("--model", self.model, "--shell", prompts=["Run the check.", "/exit"])
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "answered")
+            self.assertIn("code 2 (job 1)", json.loads(memory.messages[-1]["content"])["answer"])
+
     def test_failed_isolation_prevents_model_startup(self):
         with patch.object(app, "sandbox_prefix", return_value=[]), \
                 patch.object(app.ShellSession, "check", side_effect=app.LauncherError("isolation failed")):
