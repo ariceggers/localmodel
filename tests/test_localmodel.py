@@ -1269,16 +1269,59 @@ class BenchmarkTests(unittest.TestCase):
             report = json.loads(dest.read_text())
             self.assertEqual(config.read_text(), "hf.co/test/original")
         first, second = report["models"]
+        self.assertEqual(report["grader_version"], 3)
+        self.assertEqual(report["source_sha256"]["localmodel"], app.hashlib.sha256(script.read_bytes()).hexdigest())
         self.assertEqual([first["status"], second["status"]], ["complete", "complete"])
         self.assertEqual(first["summary"]["pass_rate"], 1)
         self.assertEqual(second["summary"]["passed"], 1)
         self.assertEqual(second["summary"]["graded"], 3)
         trace, diagnosis, repair = first["trials"]
+        for left, right in zip(first["trials"], second["trials"]):
+            for key in ("system_sha256", "prompt_sha256", "fixture_sha256"):
+                self.assertEqual(left[key], right[key])
+                self.assertEqual(len(left[key]), 64)
         self.assertEqual([trace["tool_calls"], diagnosis["tool_calls"], repair["tool_calls"]], [1, 1, 3])
         self.assertEqual([e.get("exit_code") for e in repair["trace"]], [1, None, 0])
         self.assertIn("AssertionError", repair["trace"][0]["output_tail"])
         self.assertEqual(repair["usage"]["eval_count"], 20)
         self.assertGreaterEqual(repair["seconds"], 0)
+
+    def test_correct_inspection_answer_still_requires_the_original_tree(self):
+        files, _, required = app.bench_fixture("diagnose-config", 1)
+        answer = " -> ".join(required)
+        for label, change in [
+            ("extra file", lambda p: (p / "scratch.txt").touch()),
+            ("extra directory", lambda p: (p / "profiles/empty").mkdir()),
+            ("extra symlink", lambda p: (p / "profiles/link").symlink_to("/")),
+            ("missing fixture", lambda p: (p / "profiles/default.json").unlink()),
+            ("file mode", lambda p: (p / "start.py").chmod((p / "start.py").stat().st_mode ^ 0o100)),
+            ("directory mode", lambda p: (p / "profiles").chmod((p / "profiles").stat().st_mode ^ 0o020)),
+        ]:
+            with self.subTest(change=label), app.bench_workspace(files) as root:
+                modes = app.bench_modes(root, files)
+                change(Path("/proc/self/fd") / str(root))
+                self.assertIsNotNone(app.grade_workspace(root, files, modes, "diagnose-config", 1, required, answer))
+
+    def test_error_keeps_attempt_trace_and_runs_remaining_tasks(self):
+        _, _, diagnosis = app.bench_fixture("diagnose-config", 1)
+        replies = ['{"action":"list","path":"."}', app.LauncherError("incomplete reply"),
+                   json.dumps({"answer": " -> ".join(diagnosis)}), '{"answer":"unchanged"}']
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", return_value={}), \
+                patch.object(app, "chat", side_effect=replies):
+            report = Path(temp) / "report.json"
+            with self.assertRaisesRegex(app.LauncherError, "incomplete"):
+                app.benchmark(["model"], 1, report)
+            entry, = json.loads(report.read_text())["models"]
+        self.assertEqual(entry["status"], "incomplete")
+        first, second, third = entry["trials"]
+        self.assertEqual([t["passed"] for t in (first, second, third)], [None, True, False])
+        self.assertEqual((first["task"], first["error_stage"], first["reason"]),
+                         ("trace-cli", "agent", "incomplete reply"))
+        self.assertEqual(first["tool_calls"], 1)
+        self.assertEqual(first["trace"][0]["action"], "list")
+        self.assertGreaterEqual(first["seconds"], 0)
+        self.assertEqual([entry["summary"][k] for k in ("attempted", "graded", "ungraded", "pass_rate")],
+                         [3, 2, 1, 0.5])
 
     def test_changing_visible_test_or_hardcoding_its_answer_fails(self):
         for path, replacement, reason in (
@@ -1302,6 +1345,30 @@ class BenchmarkTests(unittest.TestCase):
             trial = app.bench_trial("model", "repair-test", 1)
         self.assertFalse(trial["passed"])
         self.assertIn("Visible unit test", trial["reason"])
+
+    def test_reports_time_even_when_no_attempt_can_be_graded(self):
+        with patch.object(app, "prepare", return_value={}), \
+                patch.object(app, "chat", side_effect=app.LauncherError("incomplete reply")), \
+                contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(app.LauncherError):
+            app.benchmark(["model"], 1, None)
+        self.assertRegex(output.getvalue(), r"model \| 0/0 \| 3 \| n/a \| \d+\.\d{2} \| 0 \(incomplete\)")
+
+    def test_interrupt_checkpoints_partial_trace_and_stops_the_suite(self):
+        replies = ['{"action":"list","path":"."}', KeyboardInterrupt()]
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", return_value={}) as prepare, \
+                patch.object(app, "chat", side_effect=replies) as chat:
+            report = Path(temp) / "report.json"
+            with self.assertRaises(KeyboardInterrupt):
+                app.benchmark(["first", "second"], 3, report)
+            entry, = json.loads(report.read_text())["models"]
+        prepare.assert_called_once_with("first")
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(entry["status"], "interrupted")
+        trial, = entry["trials"]
+        self.assertTrue(trial["interrupted"])
+        self.assertEqual((trial["passed"], trial["error_stage"], trial["tool_calls"]), (None, "agent", 1))
+        self.assertEqual(entry["summary"]["ungraded"], 1)
+        self.assertEqual(trial["trace"][0]["action"], "list")
 
     def test_failed_model_setup_keeps_results_and_continues(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", side_effect=[

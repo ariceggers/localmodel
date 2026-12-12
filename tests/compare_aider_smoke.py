@@ -107,7 +107,11 @@ def main(aider):
                 result = subprocess.run(command)
                 report = json.loads((folder / "report.json").read_text())
                 assert report["tools"] == [tool]
+                assert report["source_sha256"] == {
+                    p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in (bench["ROOT"] / "localmodel", bench["SCRIPT"])}
                 entry, = report["trials"]
+                assert entry["initial_sha256"] == hashlib.sha256(bench["focus"](baseline, issue.symbols).encode()).hexdigest()
                 if result.returncode or not entry["passed"] or entry["tool"] != tool:
                     log = folder / (issue.name + "-" + tool) / "agent.log"
                     raise RuntimeError(f"{tool} failed: {entry}\n{log.read_text()[-4000:]}")
