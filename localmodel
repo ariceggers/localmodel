@@ -1493,8 +1493,16 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
     failed_edits = {}
     offer_source = repair is not None and not read_only
     retry_submission = True
-    for _ in range(TURN_LIMIT):
+    failed_job = None
+    reviewed_exit = False
+    # A partial copy of a long request could omit a constraint.
+    current_request = prompt if len(prompt.encode()) <= 1280 else "Follow the full request and its constraints above."
+    for turn in range(TURN_LIMIT):
         messages = memory.context(model, system, usage=usage, active_prompt=prompt, trace=trace)
+        if failed_job is not None and repair is None and messages[-1]["content"].startswith("Tool result: "):
+            reminder = "\n\nContinue the original request:\n" + current_request
+            if sum(len(m["content"].encode()) + 32 for m in messages) + len(reminder.encode()) <= PROMPT_BYTES:
+                messages[-1] = {**messages[-1], "content": messages[-1]["content"] + reminder}
         if offer_source:
             offer_source = False
             if repair.offer_submission(root, messages) and trace is not None:
@@ -1522,6 +1530,21 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                 call.setdefault("path", repair.path)
             if isinstance(call.get("answer"), str) and "action" not in call:
                 answer = call["answer"]
+                if repair is None and failed_job is not None:
+                    job, code = failed_job
+                    status = f"Last observed shell exit was code {code} (job {job})."
+                    if not reviewed_exit and turn + 1 < TURN_LIMIT:
+                        reviewed_exit = True
+                        if trace is not None:
+                            trace.append({"event": "shell follow-up", "job": job, "exit_code": code})
+                        memory.add("user", "Original request:\n" + current_request + "\n\n" + status
+                                   + " If the user requested a repair, read the implementation, apply the edit "
+                                     "and rerun the check before answering. For a diagnosis or a blocker, "
+                                     "answer directly with the evidence.")
+                        continue
+                    answer = status + "\n" + answer
+                    memory.add("user", status)
+                    memory.add("assistant", json.dumps({"answer": answer}))
                 if repair_file is not None and repair_digest(root, repair_file) == original:
                     if not retried:
                         retried = True
@@ -1560,6 +1583,10 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                     raise ValueError("Shell tools require /shell on or the --shell flag.")
                 result = shell.action(call)
                 show_job(result)
+                if result.get("state") == "exited":
+                    failed_job = None
+                    if result["exit_code"] and call["action"] != "stop":
+                        failed_job = result["job"], result["exit_code"]
             else:
                 print(f"  [{call['action']!r}] {call.get('path', '.')!r}", flush=True)
                 result = file_tool(root, call, failed_edits, repair)

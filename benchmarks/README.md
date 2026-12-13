@@ -12,6 +12,8 @@ the first two tasks trace a cli call and diagnose an invalid configuration. grad
 
 the report records the running launcher's sha-256, which also identifies the built-in grader. each trial records its starting fixture and task prompt hashes. trials that reach the agent include the initial system prompt hash.
 
+to check a separate bash repair, run `python3 -B tests/live_shell_repair.py ollama:qwen2.5-coder:7b` from the repo. the model gets one failing check. the grader tests the saved script with additional arguments and checks neighboring files and permissions. use `--launcher /path/to/localmodel` to compare launchers that support this grader.
+
 `passed` is true or false for a graded task. a trial error records `passed: null`, the error stage, available trace, usage, and tool count. later tasks still run. ctrl+c saves the interrupted attempt to the requested report and stops the suite. pass rate uses the number of graded tasks. the median covers timed agent attempts and excludes model preparation and grading. setup or trial errors make the command exit nonzero. results are checkpointed after each trial.
 
 on multi-gpu hosts, ollama chooses model placement. the report lists the nvidia devices visible to `nvidia-smi` and separately records the model's aggregate `size_vram` in bytes from ollama. a listed card may be idle. the benchmark also works when the nvidia inventory is unavailable. [ollama multi-gpu scheduling](https://docs.ollama.com/faq#how-does-ollama-load-models-on-multiple-gpus)
