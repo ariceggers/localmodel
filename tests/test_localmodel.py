@@ -1684,7 +1684,7 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(live, (restored.summary, restored.messages))
         self.assertEqual(live, ("summary", [{"role": "user", "content": "keep"}]))
 
-    def crash_after_journaled_tool(self, call, prompt):
+    def crash_after_journaled_tool(self, call, prompt, *flags):
         before = set(app.session_paths(app.sessions_dir()))
         pid = os.fork()
         if pid == 0:
@@ -1696,7 +1696,7 @@ class LaunchTests(unittest.TestCase):
                     return add(memory, role, content)
                 self.replies = iter([call])
                 with patch.object(app.Conversation, "add", interrupt):
-                    self.launch("-m", self.model, prompts=[prompt])
+                    self.launch("-m", self.model, *flags, prompts=[prompt])
             finally:
                 os._exit(1)
         _, status = os.waitpid(pid, 0)
@@ -1721,6 +1721,55 @@ class LaunchTests(unittest.TestCase):
         self.assertIn(first.name, notes[0]["content"])
         self.assertEqual(first.read_text(), "v2 with a later change")
         self.assertEqual(second.read_text(), "v2")
+
+    def test_resume_delivers_recorded_shell_exit_once_without_replaying_command(self):
+        command = "printf x >> runs; exit 7"
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):
+            name = self.crash_after_journaled_tool({"action": "shell", "command": command},
+                                                  "Run the requested check once.", "--shell")
+        for _ in range(2):
+            with app.session(name) as memory:
+                notes = [m["content"] for m in memory.messages
+                         if m["content"].startswith("Last recorded shell observation")]
+                self.assertEqual(len(notes), 1)
+                self.assertIn(command, notes[0])
+                self.assertIn('"exit_code": 7', notes[0])
+                self.assertEqual(memory.last_trace["outcome"], "completion unconfirmed")
+        self.assertEqual((self.work / "runs").read_bytes(), b"x")
+
+    def test_sigint_at_step_checkpoint_preserves_the_tool_result(self):
+        record = app.Conversation.record
+        def interrupt(memory, event):
+            record(memory, event)
+            if event.get("partial") == "step" and event["events"][-1].get("action") == "mkdir":
+                app.signal.raise_signal(app.signal.SIGINT)
+        self.replies = iter([{"action": "mkdir", "path": "created"}])
+        with patch.object(app.Conversation, "record", interrupt), patch.object(app.sys.stdin, "isatty", return_value=True):
+            self.launch("-m", self.model, prompts=["Create the directory.", "/exit"])
+        with app.session("latest") as memory:
+            self.assertEqual(memory.last_trace["outcome"], "interrupted")
+            results = [m["content"] for m in memory.messages if m["content"].startswith("Tool result: ")]
+            self.assertEqual(len(results), 1)
+            self.assertTrue(json.loads(results[0].removeprefix("Tool result: "))["ok"])
+        self.assertTrue((self.work / "created").is_dir())
+
+    def test_resume_distinguishes_running_and_exited_poll_observations(self):
+        for step in ({"state": "running"}, {"state": "exited", "exit_code": 0},
+                     {"state": "exited"}, {"state": "exited", "exit_code": 0, "error": "unconfirmed"}):
+            with self.subTest(step=step):
+                with app.session() as memory:
+                    memory.record({"kind": "start", "version": 1, "model": self.model, "workspace": os.getcwd()})
+                    event = {"action": "poll", "job": 1, "command": "not a shell launch", **step}
+                    memory.record({"kind": "trace", "partial": "step", "request": "check", "events": [event],
+                                   "outcome": "completion unconfirmed", "usage": {}})
+                    name = memory.journal_path.stem
+                with app.session(name) as resumed:
+                    if step["state"] == "running" or ("exit_code" in step and "error" not in step):
+                        note, = resumed.messages
+                        observed = json.loads(note["content"].split("\n", 1)[1])
+                        self.assertEqual(observed, {"action": "poll", "job": 1, **step})
+                    else:
+                        self.assertEqual(resumed.messages, [])
 
     def test_resume_delivers_completed_move_mkdir_and_delete_results_once(self):
         for action in ("move", "mkdir", "delete"):

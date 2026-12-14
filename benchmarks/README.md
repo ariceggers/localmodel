@@ -90,6 +90,8 @@ python3 tests/live_stale_write.py qwen2.5-coder:7b
 
 ### interrupt and resume a dirty project
 
+the last requested check must exit zero against the final versions of both edited files and the checker. the grader records the file versions outside the workspace when the check starts, matches the exit to that job, and reruns the check on a clean copy.
+
 run these from the checkout with git, bubblewrap, and a model already loaded on a compatible server. the default endpoint is ollama on port 11434. each case creates a temporary git repository. the protocol and settings cases interrupt inference after the first edit. the rename case stops the process after the move reaches the journal. each case changes the second file while the launcher is closed, resumes in a new process, checks the index and user edits, and independently grades the saved files.
 
 ```bash

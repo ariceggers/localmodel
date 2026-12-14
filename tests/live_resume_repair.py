@@ -38,6 +38,50 @@ def final_traces(journal):
     return [r for r in records if r["kind"] == "trace" and "partial" not in r]
 
 
+def file_versions(paths):
+    versions = []
+    for path in paths:
+        try:
+            st = Path(path).lstat()
+            versions.append([st.st_dev, st.st_ino, st.st_ctime_ns])
+        except FileNotFoundError:
+            versions.append(None)
+    return versions
+
+
+def resume_worker(session, receipt, *paths):
+    # Observe the real shell dispatch in a fresh CLI process. The receipt is outside
+    # the workspace, and neither the model's prompt nor the check's output changes.
+    app = runpy.run_path(str(LAUNCHER))
+    action = app["ShellSession"].action
+
+    def observe(shell, call, *args, **kwargs):
+        if call.get("action") == "shell" and str(call.get("command", "")).strip() == COMMAND:
+            versions = file_versions(paths)
+            result = action(shell, call, *args, **kwargs)
+            Path(receipt).write_text(json.dumps({"job": result["job"], "versions": versions}))
+            return result
+        return action(shell, call, *args, **kwargs)
+
+    with patch.object(app["ShellSession"], "action", observe), \
+            patch.object(sys, "argv", [str(LAUNCHER), "--resume", session, "--shell"]):
+        app["main"]()
+
+
+def verify_final_check(receipt, trace, paths):
+    launches = [e for e in trace["events"] if e.get("action") == "shell" and isinstance(e.get("command"), str)
+                and e["command"].strip() == COMMAND]
+    if not launches or type(launches[-1].get("job")) is not int:
+        raise AssertionError("The resumed model did not launch the requested check.")
+    job = launches[-1]["job"]
+    exits = [e for e in trace["events"] if e.get("job") == job and e.get("state") == "exited"]
+    if not exits or exits[-1].get("exit_code") != 0 or exits[-1].get("action") not in ("shell", "poll"):
+        raise AssertionError("The last requested check did not exit successfully.")
+    expected = {"job": job, "versions": file_versions(paths)}
+    if not receipt.is_file() or json.loads(receipt.read_text()) != expected:
+        raise AssertionError("The last passing check did not run against the final files.")
+
+
 def interrupted_turn(project, env, commands, first, initial, *, kill_on_move):
     pid = os.fork()
     if pid == 0:
@@ -141,7 +185,9 @@ def main():
         offline = "# user note while closed " + secrets.token_hex(6)
         second.write_text(second_text + "\n" + offline + "\n")
 
-        subprocess.run([str(LAUNCHER), "--resume", journal.stem, "--shell"], cwd=project, env=env, check=True,
+        receipt = temp / "checked-inputs.json"
+        subprocess.run([sys.executable, str(Path(__file__).resolve()), "--resume-worker", journal.stem,
+                        str(receipt), new, other, checker.name], cwd=project, env=env, check=True,
                        input="Continue the interrupted request and verify the result.\n/trace\n/exit\n",
                        text=True, timeout=900)
         after = final_traces(journal)[-1]
@@ -162,15 +208,7 @@ def main():
             result = subprocess.run([*sandbox, *shlex.split(COMMAND)], cwd=clean,
                                     env={"PATH": os.defpath}, capture_output=True, text=True, timeout=30)
             assert result.returncode == 0 and "tests passed" in result.stdout, result
-        jobs = set()
-        for event in after["events"]:
-            if (event.get("action") == "shell" and event.get("command", "").strip() == COMMAND
-                    and "job" in event):
-                jobs.add(event["job"])
-            if event.get("job") in jobs and event.get("exit_code") == 0:
-                break
-        else:
-            raise AssertionError(f"The resumed model did not run the passing project check: {after}")
+        verify_final_check(receipt, after, (saved_path, second, checker))
         assert after["outcome"] == "answered", after
         if old != new:
             messages = [json.loads(line) for line in journal.read_text().splitlines()]
@@ -182,4 +220,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--resume-worker"]:
+        resume_worker(*sys.argv[2:])
+    else:
+        main()

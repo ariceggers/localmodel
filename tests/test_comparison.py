@@ -1,12 +1,36 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from benchmarks import compare_aider as bench
+from live_resume_repair import COMMAND, file_versions, verify_final_check
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_resume_check_rejects_stale_passes_and_unrelated_jobs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "edited.txt"
+            receipt = Path(temp) / "receipt.json"
+            path.write_text("final")
+            first = {"action": "shell", "command": COMMAND, "job": 1, "state": "running"}
+            passed = {"action": "poll", "job": 1, "state": "exited", "exit_code": 0}
+            receipt.write_text(json.dumps({"job": 2, "versions": file_versions([path])}))
+            with self.assertRaisesRegex(AssertionError, "final files"):
+                verify_final_check(receipt, {"events": [first, passed]}, [path])
+            receipt.write_text(json.dumps({"job": 1, "versions": file_versions([path])}))
+            verify_final_check(receipt, {"events": [first, passed]}, [path])
+            again = dict(first, job=3)
+            unrelated = dict(passed, job=2)
+            with self.assertRaisesRegex(AssertionError, "exit successfully"):
+                verify_final_check(receipt, {"events": [first, passed, again, unrelated]}, [path])
+            replacement = path.with_suffix(".new")
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+            with self.assertRaisesRegex(AssertionError, "final files"):
+                verify_final_check(receipt, {"events": [first, passed]}, [path])
+
     def test_reconstruction_uses_python_source_line_numbers(self):
         for newline in ("\n", "\r\n", "\r"):
             with self.subTest(newline=repr(newline)):

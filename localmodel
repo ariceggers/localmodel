@@ -1756,7 +1756,7 @@ def session(resume=None):
                 pos += len(line)
             if not isinstance(memory.model, str):
                 raise LauncherError("The saved session has no model header.")
-            # A file operation can reach the trace just before its conversation message is written.
+            # A tool observation can reach the trace just before its conversation message is written.
             if event["kind"] == "trace" and event.get("partial") == "step" and event.get("events"):
                 step = event["events"][-1]
                 action = step.get("action")
@@ -1769,6 +1769,16 @@ def session(resume=None):
                         paths += f" to {step['to']!r}"
                     memory.add("user", f"Last recorded file operation: {action} on {paths} completed "
                                "before the interruption. Inspect the current workspace before continuing.")
+                elif action in ("shell", "poll", "stop") and "error" not in step and type(step.get("job")) is int:
+                    observed = {"action": action, "job": step["job"], "state": step.get("state")}
+                    if action == "shell" and isinstance(step.get("command"), str):
+                        observed["command"] = step["command"]
+                    if observed["state"] == "exited" and type(step.get("exit_code")) is int:
+                        observed["exit_code"] = step["exit_code"]
+                    if observed["state"] == "running" or "exit_code" in observed:
+                        memory.add("user", "Last recorded shell observation before the interruption. "
+                                   "Job IDs belong to the previous session. Inspect current files before relying "
+                                   "on this result.\n" + json.dumps(observed, ensure_ascii=False))
             memory.resumed = True
         print(f"Session {path.stem}" + (" resumed." if resume is not None else " created."))
         yield memory
@@ -2126,8 +2136,10 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
         except (OSError, ValueError, KeyError, TypeError) as exc:
             result = {"error": str(exc)}
             print(terminal_text(f"  Tool error: {exc}"))
-        if trace is not None:
-            trace.append(tool_event(call, result))
+        with defer_sigint():
+            if trace is not None:
+                trace.append(tool_event(call, result))
+            memory.add("user", "Tool result: " + json.dumps(result, ensure_ascii=False))
         if ((call.get("action") in ("write", "edit") and result.get("ok"))
                 or (call.get("action") == "read" and "text" in result)):
             last_file_call = call
@@ -2135,7 +2147,6 @@ def run_turn(model, root, shell, memory, prompt, *, read_only=False, trace=None,
                     and str(Path(call["path"])) == repair.path and page_offset(call) == 0 and result["next_offset"] is None):
                 read_source = result["text"]
                 offer_source = True
-        memory.add("user", "Tool result: " + json.dumps(result, ensure_ascii=False))
         if repair is None and call.get("action") == "edit" and "old" in call and result.get("lines"):
             preview = failed_edits[str(Path(call["path"]))]
             if preview.misses == 3 and preview.misses_since_read == 1:
