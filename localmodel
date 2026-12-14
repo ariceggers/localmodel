@@ -695,8 +695,8 @@ def project_overview(root):
             "paths": paths[:40], "excerpts": excerpts}
 
 
-def search_directory(directory, path, query):
-    """Search regular UTF-8 files relative to a pinned directory descriptor."""
+def search_path(parent, name, path, query):
+    """Search regular UTF-8 files at a named path or underneath a directory."""
     if not isinstance(query, str) or not 1 <= len(query) <= 160 or any(c in query for c in "\r\n\0"):
         raise ValueError("Provide a single-line literal query of 1 to 160 characters.")
     report = {"matches": [], "files_searched": 0, "skipped_large_files": 0, "unreadable": 0, "limit": None}
@@ -706,52 +706,68 @@ def search_directory(directory, path, query):
     def count_unreadable(_error):
         report["unreadable"] += 1
 
-    with closing(os.fwalk(".", dir_fd=directory, follow_symlinks=False, onerror=count_unreadable)) as walk:
-        for folder, dirs, files, fd in walk:
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in IGNORED_DIRS)
-            visited += 1
-            if visited > 3000 or len(Path(folder).parts) > 128:
-                report["limit"] = "directory scan limit"
-                return report
-            for name in sorted(files):
+    def scan_file(fd, name, relative):
+        nonlocal remaining
+        try:
+            with open_text(fd, name) as file:
+                size = os.fstat(file.fileno()).st_size
+                if size > SEARCH_FILE_BYTES:
+                    report["skipped_large_files"] += 1
+                    return
+                if size > remaining:
+                    report["limit"] = "byte limit"
+                    return
+                # Cap the read even if the file grows after fstat.
+                raw = file.buffer.read(size)
+            remaining -= len(raw)
+            if b"\0" in raw or len(raw) != size:
+                return
+            contents = raw.decode("utf-8")
+        except OSError as exc:
+            count_unreadable(exc)
+            return
+        except ValueError:
+            return
+        report["files_searched"] += 1
+        for number, line in enumerate(io.StringIO(contents, newline=None), 1):
+            index = line.find(query)
+            if index < 0:
+                continue
+            if len(report["matches"]) == 25:
+                report["limit"] = "match limit"
+                return
+            start = max(0, index - 40)
+            snippet = line[start:start + 240].rstrip("\n")
+            report["matches"].append({"path": str(relative),
+                                      "line": number, "text": snippet})
+
+    mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+    if stat.S_ISREG(mode):
+        scan_file(parent, name, Path(path))
+        return report
+    if not stat.S_ISDIR(mode):
+        raise ValueError("Search expects a regular file or directory.")
+    directory = os.open(name, DIRECTORY, dir_fd=parent)
+    try:
+        with closing(os.fwalk(".", dir_fd=directory, follow_symlinks=False, onerror=count_unreadable)) as walk:
+            for folder, dirs, files, fd in walk:
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in IGNORED_DIRS)
                 visited += 1
-                if visited > 3000:
+                if visited > 3000 or len(Path(folder).parts) > 128:
                     report["limit"] = "directory scan limit"
                     return report
-                if name.startswith("."):
-                    continue
-                try:
-                    with open_text(fd, name) as file:
-                        size = os.fstat(file.fileno()).st_size
-                        if size > SEARCH_FILE_BYTES:
-                            report["skipped_large_files"] += 1
-                            continue
-                        if size > remaining:
-                            report["limit"] = "byte limit"
-                            return report
-                        # Cap the read even if the file grows after fstat.
-                        raw = file.buffer.read(size)
-                    remaining -= len(raw)
-                    if b"\0" in raw or len(raw) != size:
-                        continue
-                    contents = raw.decode("utf-8")
-                except OSError as exc:
-                    count_unreadable(exc)
-                    continue
-                except ValueError:
-                    continue
-                report["files_searched"] += 1
-                for number, line in enumerate(io.StringIO(contents, newline=None), 1):
-                    index = line.find(query)
-                    if index < 0:
-                        continue
-                    if len(report["matches"]) == 25:
-                        report["limit"] = "match limit"
+                for name in sorted(files):
+                    visited += 1
+                    if visited > 3000:
+                        report["limit"] = "directory scan limit"
                         return report
-                    start = max(0, index - 40)
-                    snippet = line[start:start + 240].rstrip("\n")
-                    report["matches"].append({"path": str(Path(path) / folder / name),
-                                              "line": number, "text": snippet})
+                    if name.startswith("."):
+                        continue
+                    scan_file(fd, name, Path(path) / folder / name)
+                    if report["limit"]:
+                        return report
+    finally:
+        os.close(directory)
     return report
 
 
@@ -1079,11 +1095,11 @@ def perform(root, call, *, repair=None, reads=None, preview=None, history=None):
     with parent_fd(root, path) as (fd, name):
         key = str(Path(path))
         offset = page_offset(call)
-        if action in ("list", "search"):
+        if action == "search":
+            return search_path(fd, name, path, call.get("query"))
+        if action == "list":
             directory = os.open(name, DIRECTORY, dir_fd=fd)
             try:
-                if action == "search":
-                    return search_directory(directory, path, call.get("query"))
                 entries = sorted(os.listdir(directory))
             finally:
                 os.close(directory)

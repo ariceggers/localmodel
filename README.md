@@ -156,7 +156,7 @@ search for the literal "def run_turn(" and tell me which file and line define it
 /trace
 ```
 
-the model can search without `--shell`. it supplies a case-sensitive literal and an optional directory, which defaults to the project root. each match includes a workspace-relative path, a 1-based line number, and a text excerpt. search skips hidden entries, common dependency and build directories, binary files, and files over 1 mebibyte. each call returns up to 25 matching lines and reports when it reaches a scan or result limit. a narrower query or directory can help.
+the model can search without `--shell`. it supplies a case-sensitive literal and an optional file or directory, which defaults to the project root. each match includes a workspace-relative path, a 1-based line number, and a text excerpt. directory searches skip hidden entries and common dependency and build directories. all searches skip binary files and files over 1 mebibyte. each call returns up to 25 matching lines and reports when it reaches a scan or result limit. a narrower query or directory can help.
 
 ## inspect and review changes
 

@@ -1534,6 +1534,23 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(query=invalid), self.assertRaises(ValueError):
                 self.tool("search", ".", query=invalid)
 
+    def test_search_a_single_file_uses_the_same_line_numbers_and_limits(self):
+        folder = self.work / "src"
+        folder.mkdir()
+        target = folder / "consumer.py"
+        target.write_bytes(b"ignore\r\nfrom units import double\r\n")
+        (folder / "other.py").write_text("from units import double")
+        report = self.tool("search", "src/consumer.py", query="from units import")
+        self.assertEqual(report["matches"], [{"path": "src/consumer.py", "line": 2, "text": "from units import double"}])
+        self.assertEqual(report["files_searched"], 1)
+        with patch.object(app, "SEARCH_FILE_BYTES", 8):
+            self.assertEqual(self.tool("search", "src/consumer.py", query="from")["skipped_large_files"], 1)
+        (folder / "link").symlink_to(target)
+        os.mkfifo(folder / "pipe")
+        for path in ("src/link", "src/pipe"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.tool("search", path, query="from")
+
     def test_search_reports_limits_and_empty_results(self):
         (self.work / "a").write_text("X\n" * 26)
         search = {"action": "search", "query": "X"}
