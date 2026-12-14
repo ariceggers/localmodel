@@ -1722,6 +1722,43 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(first.read_text(), "v2 with a later change")
         self.assertEqual(second.read_text(), "v2")
 
+    def test_offline_edit_remains_recoverable_after_crash_and_later_changes(self):
+        path = Path("consumer file")
+        original = b"from units import double\r\n# user note \xc3\xa9\r\n"
+        path.write_bytes(original)
+        request = {"action": "edit", "path": str(path), "old": original.decode(),
+                   "new": "from counts import double\r\n"}
+        session = self.crash_after_journaled_tool(request, "update the import")
+        self.assertEqual(path.read_bytes(), request["new"].encode())
+        offline = path.read_bytes() + b"# a new change while closed\r\n"
+        path.write_bytes(offline)
+        self.replies = iter([{"action": "read", "path": str(path)},
+                             {"action": "write", "path": str(path), "text": "replaced"},
+                             {"answer": "done"}])
+        self.launch("--resume", session, prompts=["continue", "/exit"])
+        self.assertEqual(path.read_bytes(), b"replaced")
+        path.write_text("newer unsaved work")
+        with patch.object(app, "api", side_effect=AssertionError("unexpected inference")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.launch("--resume", session, prompts=['/recover "consumer file"', "/exit"])
+        files = [Path(app.shlex.split(line)[0]) for line in out.getvalue().splitlines() if ".edits/" in line]
+        self.assertCountEqual([f.read_bytes() for f in files], [original, offline])
+        self.assertTrue(all(f.stat().st_mode & 0o777 == 0o600 for f in files))
+        self.assertEqual(files[0].parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(path.read_text(), "newer unsaved work")
+
+    def test_unavailable_edit_history_leaves_existing_file_untouched(self):
+        path = Path("data.txt")
+        path.write_text("unique original")
+        with app.session() as memory, contextlib.ExitStack() as opened:
+            memory.edit_history.folder.write_text("cannot create snapshot directory")
+            root = os.open(".", app.DIRECTORY)
+            opened.callback(os.close, root)
+            call = {"action": "edit", "path": path.name, "old": "original", "new": "replacement"}
+            with self.assertRaisesRegex(app.LauncherError, "Cannot save its recovery copy"):
+                app.perform(root, call, history=memory.edit_history)
+        self.assertEqual(path.read_text(), "unique original")
+
     def test_resume_delivers_recorded_shell_exit_once_without_replaying_command(self):
         command = "printf x >> runs; exit 7"
         with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):

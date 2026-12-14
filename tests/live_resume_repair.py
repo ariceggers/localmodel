@@ -1,6 +1,7 @@
 """Interrupt a two-file repair and finish it from a fresh CLI process with a real model."""
 
 import argparse
+import hashlib
 import http.client
 import io
 import json
@@ -183,7 +184,8 @@ def main():
         assert dirty in saved_path.read_text() and second.read_text() == second_text and checker.read_text() == check
         saved = saved_path.stat()
         offline = "# user note while closed " + secrets.token_hex(6)
-        second.write_text(second_text + "\n" + offline + "\n")
+        preimage = (second_text + "\n" + offline + "\n").encode()
+        second.write_bytes(preimage)
 
         receipt = temp / "checked-inputs.json"
         subprocess.run([sys.executable, str(Path(__file__).resolve()), "--resume-worker", journal.stem,
@@ -194,6 +196,13 @@ def main():
         assert all(stat.S_ISREG(p.lstat().st_mode) for p in (saved_path, second, checker, notes))
         current = saved_path.stat()
         assert (saved.st_ino, saved.st_mtime_ns) == (current.st_ino, current.st_mtime_ns), "first edit was replayed"
+        replacements = [e for e in after["events"] if e.get("action") in ("edit", "write", "submit")
+                        and e.get("path") == other and "error" not in e and e.get("changed") is not False]
+        if replacements:
+            prefix = hashlib.sha256(os.fsencode(other)).hexdigest()
+            copies = journal.with_suffix(".edits").glob(prefix + ".*")
+            assert any(p.read_bytes() == preimage for p in copies), "Missing the pre-resume working copy"
+            print("Recovery copy matches the user's offline file byte for byte.", flush=True)
         for target, marker in ((saved_path, dirty), (second, offline)):
             assert marker in target.read_text(), f"User edit lost from {target.name}: {target.read_bytes()[:500]!r}"
         sandbox = runpy.run_path(str(LAUNCHER))["sandbox_prefix"]()

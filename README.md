@@ -227,6 +227,8 @@ resume opens the saved session locally. you can read `/trace` and `/diff` while 
 
 press ctrl+c to cancel the current input or interrupt a request and return to the interactive prompt. a shell command interrupted during its initial wait is stopped. ctrl+c during `/logs` stops following the output and leaves the job running. use `/jobs` to see active jobs and `/exit` or ctrl+d at an empty prompt to quit.
 
+use `/recover "path to file"` in the active or resumed session to list private copies saved before native edits, full-file writes, and repair submissions replace an existing text file. each printed path contains the original bytes and can be opened or compared offline. versions are listed in the order each distinct version was first saved. shell commands, moves, and deletions have no recovery copy. copies stay in the session’s sibling `.edits` directory until you remove it.
+
 after an interrupt, use `/trace` for recorded tool results and `/diff` for saved changes. an interrupted tool can already have changed a file when its result is unconfirmed. compaction keeps each completed summary when you interrupt and resume.
 
 if the launcher stops after recording a write, edit, move, deletion, or directory creation but before delivering its result, resume adds the operation to the conversation once. a move includes both paths. the next request can check the workspace for changes you made while the launcher was closed.
