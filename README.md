@@ -109,7 +109,7 @@ localmodel bench -m bartowski/Qwen2.5-Coder-7B-Instruct-abliterated-GGUF:Q4_K_M 
   -m bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M --output comparison.json
 ```
 
-the first two tasks trace a cli call and diagnose an invalid configuration. their graders check a requested final line against the fixture and verify the original files. to pass the repair task, the submitted implementation must pass the original unit test and the held-out cases in separate clean sandboxes. reports with `grader_version: 2` apply both checks. each model gets the same fixture for a given repetition, a fresh conversation per task, and temperature zero. ollama uses an 8,192-token context. set the matching context length yourself on compatible servers.
+the first two tasks trace a cli call and diagnose an invalid configuration. the grader checks the requested answer and the final workspace, including unexpected entries and permission changes. the repair task requires the original tests to fail before editing, the exact requested command to pass on the final inputs, and the patch to pass independent visible and held-out tests. grader version 4 records patch correctness, workspace preservation, and observed checks separately. each model gets the same fixture for a given repetition, a fresh conversation per task, and temperature zero. ollama uses an 8,192-token context. set the matching context length yourself on compatible servers.
 
 the report records pass rate, time per attempt, tool calls, failed command output tails, and token counts when the selected server supplies them. timing excludes model preparation and grading. results are checkpointed after each trial. a model setup or service error marks the comparison incomplete and exits nonzero. a completed benchmark can have failing tasks.
 
@@ -178,6 +178,8 @@ search for the literal "def run_turn(" and tell me which file and line define it
 
 the model can search without `--shell`. it supplies a case-sensitive literal and an optional directory, which defaults to the project root. each match includes a workspace-relative path, a 1-based line number, and a text excerpt. search skips hidden entries, common dependency and build directories, binary files, and files over 1 mebibyte. each call returns up to 25 matching lines and reports when it reaches a scan or result limit. a narrower query or directory can help.
 
+moves require an unused destination. a full-file write requires a complete read of the current contents during the same request. the launcher rechecks the destination before replacing it. exact edits can change a unique matching block while preserving the rest of a file.
+
 ## inspect and review changes
 
 type `/diff` to see staged patches, unstaged patches, and untracked file excerpts under the launch directory. it runs offline, including before the first commit, and shows changes from every author. each tracked patch section is capped at 24 kibibytes. untracked output covers up to 24 paths with 2 kibibytes per text file. the launcher uses git's stored blobs and built-in conversions. projects using custom clean filters or text conversion programs can see different output from their usual git client.
@@ -232,6 +234,21 @@ install -Dm755 localmodel "$HOME/.local/bin/localmodel"
 ```
 
 other model inputs depend on the command. `/overview` and `/review` use a read-only system message. they supply project excerpts and git changes respectively. compaction uses a separate summarization prompt in `Conversation.context`. the startup check in `prepare` sends its own request for `{"answer":"ready"}` before chat begins.
+
+## verify a requested check
+
+at the prompt, register the exact shell command and the workspace files it depends on. include the test file and relevant source files. the registration lasts until you replace it, enter `/check off`, or reset the session.
+
+```text
+/check "python3 -m unittest -q" packing.py test_packing.py
+/shell on
+fix the packing bug and run the registered check
+/check
+```
+
+registration grants no shell permission. the model can run the command with bash enabled, or you can type `/run python3 -m unittest -q` yourself. the journal preserves the command, exit code and input versions across interruption, resume and compaction. opening a session never reruns a check. use the explicit registration for a machine-verifiable result.
+
+`/check` and `localmodel --check-status [id]` report the same json. run the latter in the original launch directory for a script. exit zero means the observed command passed on the current versions of all declared files. other states include pending, failed, stale, unconfirmed and unset. verification covers only the declared inputs. an older launcher cannot resume a session containing the new check records.
 
 ## resume a session
 
