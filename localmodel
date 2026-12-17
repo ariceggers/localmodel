@@ -1986,7 +1986,7 @@ def workspace_error(root, files, modes, task):
     return None
 
 
-def grade_trial(root, files, modes, task, repetition, required, trial, memory):
+def grade_trial(root, files, modes, task, repetition, required, trial):
     issue = workspace_error(root, files, modes, task)
     trial["workspace_preserved"] = issue is None
     if task == "repair-test":
@@ -1996,10 +1996,8 @@ def grade_trial(root, files, modes, task, repetition, required, trial, memory):
             patch_error = f"Invalid patch: {exc}"
         else:
             patch_error = grade_packing(candidate, files["test_packing.py"], repetition)
-        status = memory.check_status(root)
+        status = trial["verification"]
         trial["patch_passed"] = patch_error is None
-        trial["verification"] = status
-        trial["requested_check_observed"] = status["status"] in ("verified", "failed")
         if issue or patch_error:
             return issue or patch_error
         if status["baseline_exit_code"] != 1:
@@ -2024,8 +2022,11 @@ def bench_trial(model, task, repetition):
     trace = []
     usage = Counter()
     trial = {"task": task, "run": repetition, "passed": None, "seconds": None, "answer": None, "trace": trace,
+             "workspace_preserved": None,
              "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
              "fixture_sha256": hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()}
+    if task == "repair-test":
+        trial.update(patch_passed=None, verification=None, requested_check_observed=None)
     stage = "setup"
     try:
         with bench_workspace(files) as root:
@@ -2033,19 +2034,25 @@ def bench_trial(model, task, repetition):
             memory = Conversation()
             if task == "repair-test":
                 memory.require_check(root, BENCH_CHECK, list(files))
-            with closing(ShellSession(root)) as shell:
-                # Running the fixture tests must not add Python bytecode to the submission.
-                shell.prefix = [*shell.prefix, "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1"]
-                system = system_message(shell, False, root, check=memory.check)["content"]
-                trial["system_sha256"] = hashlib.sha256(system.encode()).hexdigest()
-                stage = "agent"
-                start = time.monotonic()
-                try:
-                    trial["answer"] = run_turn(model, root, shell, memory, prompt, trace=trace, usage=usage)
-                finally:
-                    trial["seconds"] = round(time.monotonic() - start, 3)
+            try:
+                with closing(ShellSession(root)) as shell:
+                    # Running the fixture tests must not add Python bytecode to the submission.
+                    shell.prefix = [*shell.prefix, "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1"]
+                    system = system_message(shell, False, root, check=memory.check)["content"]
+                    trial["system_sha256"] = hashlib.sha256(system.encode()).hexdigest()
+                    stage = "agent"
+                    start = time.monotonic()
+                    try:
+                        trial["answer"] = run_turn(model, root, shell, memory, prompt, trace=trace, usage=usage)
+                    finally:
+                        trial["seconds"] = round(time.monotonic() - start, 3)
+            finally:
+                if memory.check:
+                    status = memory.check_status(root)
+                    trial["verification"] = status
+                    trial["requested_check_observed"] = status["status"] in ("verified", "failed")
             stage = "grader"
-            trial["reason"] = grade_trial(root, files, modes, task, repetition, required, trial, memory)
+            trial["reason"] = grade_trial(root, files, modes, task, repetition, required, trial)
             trial["passed"] = trial["reason"] is None
     except (LauncherError, OSError, ValueError, http.client.HTTPException) as exc:
         trial.update(passed=None, error_stage=stage, reason=str(exc))

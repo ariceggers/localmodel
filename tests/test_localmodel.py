@@ -1457,6 +1457,17 @@ class BenchmarkTests(unittest.TestCase):
             self.stack.enter_context(patch.object(app, "sandbox_prefix", return_value=[]))
             self.stack.enter_context(patch.object(app.ShellSession, "check"))
 
+    def test_interrupted_repair_keeps_check_evidence_and_leaves_the_patch_ungraded(self):
+        with patch.object(app, "chat", side_effect=[json.dumps({"action": "shell", "command": app.BENCH_CHECK}),
+                                                   app.LauncherError("model disconnected")]):
+            trial = app.bench_trial("scripted", "repair-test", 1)
+        self.assertIsNone(trial["passed"])
+        self.assertIsNone(trial["patch_passed"])
+        self.assertEqual(trial["error_stage"], "agent")
+        self.assertTrue(trial["requested_check_observed"])
+        self.assertEqual(trial["verification"]["status"], "failed")
+        self.assertEqual(trial["verification"]["last"]["exit_code"], 1)
+
     def test_correct_patch_with_missing_or_outdated_check_fails_the_workflow(self):
         fix = {"action": "edit", "path": "packing.py", "old": "units // capacity",
                "new": "(units + capacity - 1) // capacity"}
