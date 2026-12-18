@@ -79,6 +79,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Install the sandbox for release acceptance
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
       - name: Verify tag and extract release notes
         run: |
           version=$(./localmodel --version)
