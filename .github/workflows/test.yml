@@ -14,8 +14,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap ripgrep
-      - name: Run tests including the live namespace check
-        run: sudo env LOCALMODEL_REQUIRE_SANDBOX_TEST=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Test the installed launcher including the live namespace check
+        run: |
+          install -Dm755 localmodel "$RUNNER_TEMP/bin/localmodel"
+          sudo env LOCALMODEL_TEST_LAUNCHER="$RUNNER_TEMP/bin/localmodel" LOCALMODEL_REQUIRE_SANDBOX_TEST=1 \
+            /usr/bin/python3 -B -m unittest discover -s tests -v
       - name: Check historical Aider comparison fixtures inside Bubblewrap
         run: sudo /usr/bin/python3 benchmarks/compare_aider.py --verify
       - name: Exercise both comparison clients against scripted local responses
@@ -76,6 +79,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Install the sandbox for release acceptance
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
       - name: Verify tag and extract release notes
         run: |
           version=$(./localmodel --version)
@@ -113,3 +120,7 @@ jobs:
           fi
           cmp ./localmodel "$HOME/.local/bin/localmodel"
           "$HOME/.local/bin/localmodel" --version
+          cd tests
+          sudo env LOCALMODEL_TEST_LAUNCHER="$HOME/.local/bin/localmodel" LOCALMODEL_REQUIRE_SANDBOX_TEST=1 \
+            /usr/bin/python3 -B -m unittest -v test_localmodel.WorkspaceTests test_localmodel.BenchmarkTests \
+            test_localmodel.CheckStatusCLITests test_localmodel.LaunchTests.test_check_survives_compaction_crash_and_resume_and_reports_the_same_state_to_scripts

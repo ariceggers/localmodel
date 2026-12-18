@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v0.4.0
+
+- Preserve occupied move destinations and reject unseen or stale full-file writes.
+- Track an explicit shell check and its file versions across compaction and resume. Inspect it offline with `/check` or `--check-status`.
+- Grade the repair workflow against observed checks before and after the edit and report patch correctness separately.
+- The benchmark grader checks the final workspace for unexpected entries, removals, type changes, and permission changes.
+- Benchmark reports identify the code and inputs used. A trial error keeps its trace and allows the next task to run. Ctrl+C checkpoints the interrupted trial before exiting.
+
 ## v0.3.5
 
 - Give small named repairs a numbered copy of the target when the prompt budget permits. The model can submit ordered line replacements in one atomic write after source and syntax checks.

@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 
-script = Path(__file__).resolve().parents[1] / "localmodel"
+repository = Path(__file__).resolve().parents[1]
+script = Path(os.environ.get("LOCALMODEL_TEST_LAUNCHER", repository / "localmodel")).resolve()
 loader = importlib.machinery.SourceFileLoader("localmodel", str(script))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 app = importlib.util.module_from_spec(spec)
@@ -387,8 +388,10 @@ class ReviewTests(unittest.TestCase):
         source.write_bytes(original)
         repair = app.RepairTarget(source.name)
         failures = {}
+        reads = {}
         def act(action, **args):
-            return app.file_tool(self.root, {"path": source.name, "action": action, **args}, failures, repair)
+            return app.file_tool(self.root, {"path": source.name, "action": action, **args}, failures, repair, reads=reads)
+        act("read")
         act("edit", old="missing", new="")
         for action, args in [("edit", {"old": "n}", "new": "n"}),
                              ("write", {"text": "items = [1"}),
@@ -408,6 +411,7 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only for a shown repair target line"):
             app.file_tool(self.root, {"action": "edit", "path": other.name, "line": 1, "new": ""}, failures, repair)
         source.write_text("items = [")
+        act("read")
         self.assertTrue(act("write", text="items = []")["ok"])
 
     def test_named_repair_bounds_repeated_misses_across_fresh_reads(self):
@@ -462,7 +466,7 @@ class McpTests(unittest.TestCase):
         self.work = Path(temp.name)
         self.root = os.open(self.work, app.DIRECTORY)
         self.addCleanup(os.close, self.root)
-        (self.work / "server.py").write_bytes((script.parent / "examples/python_symbols.py").read_bytes())
+        (self.work / "server.py").write_bytes((repository / "examples/python_symbols.py").read_bytes())
         (self.work / "calc.py").write_text("async def total():\n    return 4\n")
         self.command = ["/usr/bin/python3", "server.py"]
 
@@ -664,6 +668,131 @@ class BackendTests(unittest.TestCase):
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_create_without_hard_links_still_respects_a_competing_file(self):
+        with patch.object(app.os, "link", side_effect=OSError(app.errno.EOPNOTSUPP, "unsupported")):
+            self.tool("write", "notes", text="winner")
+            with self.assertRaises(app.FileChanged):
+                app.write_text(self.root, "notes", "second writer", None)
+        self.assertEqual((self.work / "notes").read_text(), "winner")
+        self.assertEqual(list(self.work.glob(".localmodel-*")), [])
+
+    def test_edit_and_creation_preserve_a_competing_save_during_publication(self):
+        path = self.work / "config"
+        path.write_text("port=80")
+        publish = app.write_text
+        def update_first(*args):
+            path.write_text("port=80\nname=external")
+            return publish(*args)
+        with patch.object(app, "write_text", side_effect=update_first), self.assertRaisesRegex(ValueError, "changed"):
+            self.tool("edit", path.name, old="80", new="443")
+        self.assertEqual(path.read_text(), "port=80\nname=external")
+
+        fresh = self.work / "new"
+        link = os.link
+        def create_first(*args, **kwargs):
+            fresh.write_text("external")
+            return link(*args, **kwargs)
+        with patch.object(app.os, "link", side_effect=create_first), self.assertRaisesRegex(ValueError, "appeared"):
+            self.tool("write", fresh.name, text="localmodel")
+        self.assertEqual(fresh.read_text(), "external")
+        self.assertEqual(list(self.work.glob(".localmodel-*")), [])
+
+    def test_write_does_not_recreate_a_file_removed_after_a_read(self):
+        path = self.work / "notes"
+        path.write_text("old")
+        reads = {}
+        def call(action, **kwargs):
+            return app.file_tool(self.root, dict(action=action, path=path.name, **kwargs), {}, reads=reads)
+        call("read")
+        path.unlink()
+        self.assertTrue(call("write", text="old")["read_required"])
+        self.assertFalse(path.exists())
+        with self.assertRaises(FileNotFoundError):
+            call("read")
+        self.assertTrue(call("write", text="fresh")["ok"])
+
+    def test_whole_file_write_requires_contiguous_current_pages(self):
+        path = self.work / "words"
+        path.write_bytes(("é" * app.PAGE + "\r\ntail").encode())
+        reads = {}
+        def call(action, **args):
+            return app.perform(self.root, dict(action=action, path=path.name, **args), reads=reads)
+        self.assertTrue(call("write", text="short")["read_required"])
+        call("read", offset=app.PAGE)
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], 0)
+        call("read")
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], app.PAGE)
+        path.write_bytes(("à" * app.PAGE + "\r\ntail").encode())
+        call("read", offset=app.PAGE)
+        self.assertEqual(call("write", text="short")["suggested_read"]["offset"], 0)
+        call("read")
+        call("read", offset=app.PAGE)
+        self.assertTrue(call("write", text="short")["ok"])
+        self.assertEqual(path.read_text(), "short")
+
+    def test_move_rejects_invalid_names_and_unavailable_atomic_rename(self):
+        source = self.work / "source"
+        source.write_text("draft")
+        for path, dest in (("source\0suffix", "new"), ("source", "new\0suffix")):
+            with self.subTest(path=path, dest=dest), self.assertRaises(ValueError):
+                self.tool("move", path, to=dest)
+        with patch("ctypes.CDLL", return_value=object()), self.assertRaises(OSError) as caught:
+            self.tool("move", "source", to="new")
+        self.assertEqual(caught.exception.errno, app.errno.ENOSYS)
+        self.assertEqual(list(self.work.iterdir()), [source])
+        self.assertEqual(source.read_text(), "draft")
+        with self.assertRaises(FileNotFoundError) as missing:
+            self.tool("move", "missing", to="free")
+        self.assertEqual((missing.exception.filename, missing.exception.filename2), ("missing", "free"))
+
+    def test_two_moves_to_one_name_preserve_both_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(2)
+        def move(name):
+            (self.work / name).write_text(name)
+            start.wait(timeout=5)
+            try:
+                self.tool("move", name, to="result")
+            except FileExistsError:
+                return False
+            return True
+
+        names = ["first", "second"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = dict(zip(names, pool.map(move, names)))
+        winner = (self.work / "result").read_text()
+        loser, = [name for name in names if name != winner]
+        self.assertEqual(outcomes, {winner: True, loser: False})
+        self.assertFalse((self.work / winner).exists())
+        self.assertEqual((self.work / loser).read_text(), loser)
+
+    def test_move_preserves_occupied_file_directory_and_dangling_link(self):
+        source = self.work / "source"
+        source.write_text("draft")
+        target = self.work / "target"
+        target.write_text("published")
+        with self.assertRaises(FileExistsError):
+            self.tool("move", source.name, to=target.name)
+        self.assertEqual(source.read_text(), "draft")
+        self.assertEqual(target.read_text(), "published")
+        link = self.work / "link"
+        link.symlink_to("missing")
+        with self.assertRaises(FileExistsError):
+            self.tool("move", source.name, to=link.name)
+        self.assertEqual(link.readlink(), Path("missing"))
+        folder = self.work / "folder"
+        folder.mkdir()
+        self.tool("move", source.name, to="folder/source")
+        empty = self.work / "empty"
+        empty.mkdir()
+        with self.assertRaises(FileExistsError):
+            self.tool("move", folder.name, to=empty.name)
+        self.assertEqual(list(empty.iterdir()), [])
+        self.tool("move", folder.name, to="empty/renamed")
+        self.assertEqual((empty / "renamed/source").read_text(), "draft")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -787,6 +916,27 @@ class WorkspaceTests(unittest.TestCase):
 
 
 class LaunchTests(unittest.TestCase):
+    def test_whole_file_write_rechecks_what_the_model_read(self):
+        path = self.work / "settings.txt"
+        path.write_text("limit=1\n")
+        def replies():
+            yield {"action": "read", "path": "./settings.txt"}
+            path.write_text("limit=1\nowner=alice\n")
+            yield {"action": "write", "path": path.name, "text": "limit=2\n"}
+            self.assertEqual(path.read_text(), "limit=1\nowner=alice\n")
+            result = json.loads(self.messages[-1][-1]["content"].removeprefix("Tool result: "))
+            self.assertTrue(result["read_required"])
+            yield result["suggested_read"]
+            yield {"action": "write", "path": path.name, "text": "limit=2\nowner=alice\n"}
+            yield {"answer": "done"}
+        self.replies = replies()
+        self.launch("--model", self.model, prompts=["raise the limit", "/exit"])
+        self.assertEqual(path.read_text(), "limit=2\nowner=alice\n")
+        self.replies = iter([{"action": "write", "path": path.name, "text": "limit=3\n"}, {"answer": "stopped"}])
+        self.launch("--resume", prompts=["update again", "/exit"])
+        self.assertIn('"read_required": true', self.messages[-1][-1]["content"])
+        self.assertEqual(path.read_text(), "limit=2\nowner=alice\n")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -906,6 +1056,45 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("Request: 'Next task'\nOutcome: answered\n  No tools", text)
         self.assertTrue(text.rstrip().endswith("No request trace is available for this session."))
         self.assertNotIn("/trace", str(self.messages[-1]))
+
+    def test_check_survives_compaction_crash_and_resume_and_reports_the_same_state_to_scripts(self):
+        path = self.work / "target file"
+        path.write_text("before")
+        command = "test -f 'target file'"
+        with patch.object(app, "sandbox_prefix", return_value=[]), patch.object(app.ShellSession, "check"):
+            self.launch(prompts=[f'/check "{command}" "target file"', "/shell on", "/run " + command, "/exit"])
+        def status(expected, code):
+            with patch("sys.argv", ["localmodel", "--check-status"]), self.assertRaises(SystemExit) as rc, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                app.main()
+            self.assertEqual(rc.exception.code, code)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["status"], expected)
+            return result
+        verified = status("verified", 0)
+        with app.session("latest") as memory:
+            for text in ("first", "second", "third"):
+                memory.add("user", text)
+            with patch.object(app, "chat", return_value='{"answer":"summary without any command"}'):
+                memory.context("model", {"content": ""}, force=True)
+            self.assertEqual(status("verified", 0), verified)
+        path.write_text("after")
+        stale = status("stale", 1)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.launch("--resume", prompts=["/check", "/exit"])
+        shown = next(line for line in output.getvalue().splitlines() if line.startswith("{"))
+        self.assertEqual(json.loads(shown), stale)
+        pid = os.fork()
+        if pid == 0:
+            with app.session("latest") as memory:
+                root = os.open(".", app.DIRECTORY)
+                with patch.object(app.ShellSession, "action", side_effect=lambda *args: os._exit(45)):
+                    memory.shell_action(root, object.__new__(app.ShellSession), {"action": "shell", "command": command})
+            os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 45)
+        self.assertIsNone(status("unconfirmed", 1)["last"]["exit_code"])
+        self.launch("--resume", prompts=["/reset", "/exit"])
+        status("unset", 1)
 
     def test_trace_totals_and_read_pagination(self):
         (self.work / "large").write_text("x" * (app.PAGE + 1))
@@ -1210,6 +1399,54 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(parent_file.read_text(), "host")
 
 
+class CheckStatusCLITests(unittest.TestCase):
+    def test_cli_uses_the_launch_directory_for_check_status_and_resume(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder) / "repo"
+            child = project / "child"
+            child.mkdir(parents=True)
+            (project / "a").write_text("saved")
+            env = {**os.environ, "XDG_STATE_HOME": folder + "/state", "XDG_CONFIG_HOME": folder + "/config"}
+            def cli(*args, cwd=project, commands=""):
+                return subprocess.run([str(script), *args], cwd=cwd, env=env, input=commands,
+                                      text=True, capture_output=True, timeout=10)
+            self.assertEqual(cli(commands='/check "true" a\n/exit\n').returncode, 0)
+            start = cli("--check-status")
+            self.assertEqual(start.returncode, 1)
+            self.assertEqual(json.loads(start.stdout)["status"], "pending")
+            self.assertIn("No saved sessions", cli("--sessions", cwd=child).stdout)
+            reopened = cli("--resume", commands="/check\n/exit\n")
+            self.assertEqual(reopened.returncode, 0, reopened.stderr)
+            self.assertIn(start.stdout.strip(), reopened.stdout)
+
+    def test_only_the_matching_shell_job_can_complete_a_receipt(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "file"
+            path.write_text("initial")
+            root = os.open(folder, app.DIRECTORY)
+            self.addCleanup(os.close, root)
+            memory = app.Conversation()
+            memory.require_check(root, "test file", [path.name])
+            check = {"action": "shell", "command": "test file"}
+            poll = {"action": "poll", "job": 1}
+            shell, other = Mock(), Mock()
+            shell.action.return_value = {"job": 1, "state": "running"}
+            memory.shell_action(root, shell, check)
+            other.action.return_value = {"job": 1, "state": "exited", "exit_code": 0}
+            memory.shell_action(root, other, poll)
+            self.assertEqual(memory.check_status(root)["status"], "unconfirmed")
+            shell.action.return_value = {"job": 1, "state": "exited", "exit_code": 7}
+            memory.shell_action(root, shell, poll)
+            self.assertEqual(memory.check_status(root)["status"], "failed")
+            shell.action.return_value = {"job": 2, "state": "exited", "exit_code": 0}
+            memory.shell_action(root, shell, check)
+            self.assertEqual(memory.check_status(root)["status"], "verified")
+            path.unlink()
+            self.assertEqual(memory.check_status(root)["status"], "stale")
+
+
 class BenchmarkTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
@@ -1219,6 +1456,36 @@ class BenchmarkTests(unittest.TestCase):
             # Scripted model replies below only execute these test fixtures. CI uses real Bubblewrap.
             self.stack.enter_context(patch.object(app, "sandbox_prefix", return_value=[]))
             self.stack.enter_context(patch.object(app.ShellSession, "check"))
+
+    def test_interrupted_repair_keeps_check_evidence_and_leaves_the_patch_ungraded(self):
+        with patch.object(app, "chat", side_effect=[json.dumps({"action": "shell", "command": app.BENCH_CHECK}),
+                                                   app.LauncherError("model disconnected")]):
+            trial = app.bench_trial("scripted", "repair-test", 1)
+        self.assertIsNone(trial["passed"])
+        self.assertIsNone(trial["patch_passed"])
+        self.assertEqual(trial["error_stage"], "agent")
+        self.assertTrue(trial["requested_check_observed"])
+        self.assertEqual(trial["verification"]["status"], "failed")
+        self.assertEqual(trial["verification"]["last"]["exit_code"], 1)
+
+    def test_correct_patch_with_missing_or_outdated_check_fails_the_workflow(self):
+        fix = {"action": "edit", "path": "packing.py", "old": "units // capacity",
+               "new": "(units + capacity - 1) // capacity"}
+        check = {"action": "shell", "command": app.BENCH_CHECK}
+        later_edit = {"action": "edit", "path": "packing.py", "old": "Count boxes", "new": "Count full boxes"}
+        for steps, status, observed, baseline in [
+                ([fix], "pending", False, None),
+                ([check, fix], "stale", False, 1),
+                ([fix, check], "verified", True, None),
+                ([check, fix, check, later_edit], "stale", False, 1)]:
+            with self.subTest(steps=steps), patch.object(app, "chat", side_effect=map(
+                    json.dumps, [*steps, {"answer": "All tests passed."}])):
+                trial = app.bench_trial("scripted", "repair-test", 1)
+                self.assertFalse(trial["passed"])
+                self.assertTrue(trial["patch_passed"] and trial["workspace_preserved"])
+                self.assertIs(trial["requested_check_observed"], observed)
+                self.assertEqual(trial["verification"]["status"], status)
+                self.assertEqual(trial["verification"]["baseline_exit_code"], baseline)
 
     def test_compare_models_through_cli(self):
         def backend(endpoint, payload):
@@ -1269,16 +1536,58 @@ class BenchmarkTests(unittest.TestCase):
             report = json.loads(dest.read_text())
             self.assertEqual(config.read_text(), "hf.co/test/original")
         first, second = report["models"]
+        self.assertEqual(report["grader_version"], 4)
+        self.assertEqual(report["source_sha256"]["localmodel"], app.hashlib.sha256(script.read_bytes()).hexdigest())
         self.assertEqual([first["status"], second["status"]], ["complete", "complete"])
         self.assertEqual(first["summary"]["pass_rate"], 1)
         self.assertEqual(second["summary"]["passed"], 1)
         self.assertEqual(second["summary"]["graded"], 3)
         trace, diagnosis, repair = first["trials"]
+        for left, right in zip(first["trials"], second["trials"]):
+            for key in ("system_sha256", "prompt_sha256", "fixture_sha256"):
+                self.assertEqual(left[key], right[key])
+                self.assertEqual(len(left[key]), 64)
         self.assertEqual([trace["tool_calls"], diagnosis["tool_calls"], repair["tool_calls"]], [1, 1, 3])
         self.assertEqual([e.get("exit_code") for e in repair["trace"]], [1, None, 0])
         self.assertIn("AssertionError", repair["trace"][0]["output_tail"])
         self.assertEqual(repair["usage"]["eval_count"], 20)
         self.assertGreaterEqual(repair["seconds"], 0)
+
+    def test_correct_inspection_answer_still_requires_the_original_tree(self):
+        files, _, _ = app.bench_fixture("diagnose-config", 1)
+        for label, change in [
+            ("extra file", lambda p: (p / "scratch.txt").touch()),
+            ("extra directory", lambda p: (p / "profiles/empty").mkdir()),
+            ("extra symlink", lambda p: (p / "profiles/link").symlink_to("/")),
+            ("missing fixture", lambda p: (p / "profiles/default.json").unlink()),
+            ("file mode", lambda p: (p / "start.py").chmod((p / "start.py").stat().st_mode ^ 0o100)),
+            ("directory mode", lambda p: (p / "profiles").chmod((p / "profiles").stat().st_mode ^ 0o020)),
+        ]:
+            with self.subTest(change=label), app.bench_workspace(files) as root:
+                modes = app.bench_modes(root, files)
+                change(Path("/proc/self/fd") / str(root))
+                self.assertIsNotNone(app.workspace_error(root, files, modes, "diagnose-config"))
+
+    def test_error_keeps_attempt_trace_and_runs_remaining_tasks(self):
+        _, _, diagnosis = app.bench_fixture("diagnose-config", 1)
+        replies = ['{"action":"list","path":"."}', app.LauncherError("incomplete reply"),
+                   json.dumps({"answer": " -> ".join(diagnosis)}), '{"answer":"unchanged"}']
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", return_value={}), \
+                patch.object(app, "chat", side_effect=replies):
+            report = Path(temp) / "report.json"
+            with self.assertRaisesRegex(app.LauncherError, "incomplete"):
+                app.benchmark(["model"], 1, report)
+            entry, = json.loads(report.read_text())["models"]
+        self.assertEqual(entry["status"], "incomplete")
+        first, second, third = entry["trials"]
+        self.assertEqual([t["passed"] for t in (first, second, third)], [None, True, False])
+        self.assertEqual((first["task"], first["error_stage"], first["reason"]),
+                         ("trace-cli", "agent", "incomplete reply"))
+        self.assertEqual(first["tool_calls"], 1)
+        self.assertEqual(first["trace"][0]["action"], "list")
+        self.assertGreaterEqual(first["seconds"], 0)
+        self.assertEqual([entry["summary"][k] for k in ("attempted", "graded", "ungraded", "pass_rate")],
+                         [3, 2, 1, 0.5])
 
     def test_changing_visible_test_or_hardcoding_its_answer_fails(self):
         for path, replacement, reason in (
@@ -1286,6 +1595,7 @@ class BenchmarkTests(unittest.TestCase):
             ("packing.py", "def boxes_needed(units, capacity): return 3", "held-out packing"),
         ):
             with self.subTest(path=path), patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "read", "path": path}),
                 json.dumps({"action": "write", "path": path, "text": replacement}),
                 '{"answer":"Fixed."}',
             ]):
@@ -1298,10 +1608,35 @@ class BenchmarkTests(unittest.TestCase):
                   "    if capacity == 3:\n        return units // capacity\n"
                   "    return (units + capacity - 1) // capacity\n")
         with patch.object(app, "chat", side_effect=[
+                json.dumps({"action": "read", "path": "packing.py"}),
                 json.dumps({"action": "write", "path": "packing.py", "text": source}), '{"answer":"Done."}']):
             trial = app.bench_trial("model", "repair-test", 1)
         self.assertFalse(trial["passed"])
         self.assertIn("Visible unit test", trial["reason"])
+
+    def test_reports_time_even_when_no_attempt_can_be_graded(self):
+        with patch.object(app, "prepare", return_value={}), \
+                patch.object(app, "chat", side_effect=app.LauncherError("incomplete reply")), \
+                contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(app.LauncherError):
+            app.benchmark(["model"], 1, None)
+        self.assertRegex(output.getvalue(), r"model \| 0/0 \| 3 \| n/a \| \d+\.\d{2} \| 0 \(incomplete\)")
+
+    def test_interrupt_checkpoints_partial_trace_and_stops_the_suite(self):
+        replies = ['{"action":"list","path":"."}', KeyboardInterrupt()]
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", return_value={}) as prepare, \
+                patch.object(app, "chat", side_effect=replies) as chat:
+            report = Path(temp) / "report.json"
+            with self.assertRaises(KeyboardInterrupt):
+                app.benchmark(["first", "second"], 3, report)
+            entry, = json.loads(report.read_text())["models"]
+        prepare.assert_called_once_with("first")
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(entry["status"], "interrupted")
+        trial, = entry["trials"]
+        self.assertTrue(trial["interrupted"])
+        self.assertEqual((trial["passed"], trial["error_stage"], trial["tool_calls"]), (None, "agent", 1))
+        self.assertEqual(entry["summary"]["ungraded"], 1)
+        self.assertEqual(trial["trace"][0]["action"], "list")
 
     def test_failed_model_setup_keeps_results_and_continues(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(app, "prepare", side_effect=[
